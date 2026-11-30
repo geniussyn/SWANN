@@ -12,7 +12,7 @@ Two variants were built.
 
 ## 2. Variant A: 4-bit traversal on int4 MMA (the one to put in the paper)
 
-Code: branch `tc-mma` (on top of `dev-gpuann`), file `gpuann/csrc/local_search.cu`: `mma_u4`, `tc4_tile`, the `if (TC)` block in `advance_kernel`. Python toggle: `engine.ext().set_tc4(1)`. Benchmark: `bench/tc4_bench.py`.
+Code: branch `tc-mma` (on top of `dev-gpuann`), file `gpuann/csrc/local_search.cu`: `mma_u4`/`tc4_tile` (int4 form), `mma_u8`/`tc8_tile` (int8 form), the `if (TC)` block in `advance_kernel`. Python toggle: `engine.ext().set_tc4(mode)` with 1 = int4 MMA, 2 = int8 MMA (use 2 on Blackwell). Benchmark: `bench/tc4_bench.py`.
 
 **Algebra.** Stored codes are the paper's nib4 format: rotated vector, 16 levels, offset-binary n ∈ {0..15} representing n − 8, per-vector scale sc. The query (rotated, fp32) is quantised once per launch to 12 bits:
 
@@ -63,7 +63,32 @@ The rescore against fp16 (depth 32) is unchanged.
 - "SWANN feeds the packed codes directly to int4 Tensor Core MMAs with the query split into nibble rows, removing the decode."
 - "The search stage is X× faster at equal evaluations and equal recall."
 
-**Risk:** whether sm_120 (RTX PRO 6000 Blackwell) runs `mma.sync` .u4/.s4 at full rate is **unverified**; Hopper-class parts de-emphasised int4. If it is slow there, the fallback on Blackwell is the FP4/e2m1 `.kind::f8f6f4` MMA path, which has not been tried.
+**Blackwell (sm_120) — verified from SASS (nvcc 12.8), and the resulting int8 mode.**
+
+| PTX | sm_80 (A100) | sm_90 (H100) | sm_120 (RTX PRO 6000) |
+|---|---|---|---|
+| `mma.m16n8k64.u4` | native `IMMA.16864.U4` | 2x `IMMA.16832.U8` + 26 int ops | 2x `IMMA.16832.U8` + 18 `LOP3`/`SHF` (**emulated**) |
+| `mma.m8n8k128.b1.and.popc` | native `BMMA` | native `BMMA` | 4x `IMMA.U8` + 15 int ops (**emulated**) |
+| `mma.m16n8k32.u8` | native | native | native |
+
+So on the paper's device the int4 form is emulated, and `set_tc4(2)` selects an **int8 MMA** form, native on all three. This should be the default on Blackwell.
+- **Codes:** widened in registers, three ALU ops per 8 values: `w & 0x0F0F0F0F` gives the even coordinates and `(w >> 4) & 0x0F0F0F0F` the odd ones. This is much cheaper than the exponent-trick decode, which is one op per value plus an FMA.
+- **Candidates on M:** sixteen per MMA (`g` and `g+8`).
+- **Query on N:** byte planes holding the high 4 bits of the 12-bit query, a ones column (giving the sum of n), and the low 8 bits.
+- **Score:** the same formula as the int4 form, accumulated in int32 without overflow at d = 4096.
+- **Verified:** it matches the integer formula on 48k entries (max err 5e-5), and recall after the rescore is unchanged.
+
+**A100 end-to-end** (MS MARCO 1M, batch 10,000, elide_visited, equal recall, includes selection + rotation + rescore):
+
+| | int4 mode (`set_tc4(1)`) | int8 mode (`set_tc4(2)`) |
+|---|---:|---:|
+| QPS vs CUDA-core nib4 | 1.27–1.45x | 1.20–1.33x |
+
+On A100, int4 is slightly faster because it is native there. On RTX PRO 6000 only the int8 mode should be measured and reported.
+
+Microbench (estimator only, A100): the u4 and i8 forms both reach about 1.78 TB/s (HBM) at d = 1024, against 0.9–1.0 TB/s for the CUDA-core nib4 loop. That is 2–4.5x from HBM and 4–9x from L2.
+
+8-bit vs 12-bit query: no measurable difference after the fp16 rescore. Top-10 overlap with the fp16-query reference is 0.997–0.999 at 8 bits and 1.0 at 12 bits; recall@10 after rescoring is identical. 12 bits costs nothing extra, so it is the default.
 
 ## 3. Variant B: fp16 traversal with a Tensor Core prefilter (supporting result)
 
@@ -97,6 +122,7 @@ Code: `swann` main-line kernel, branch `tc-two-phase` (on top of `main`): `warp_
 - No number above comes from the paper's GPU, its corpora (MS MARCO-O/-Q at 3072/4096-d) or its protocol (full L/V/ε sweep, 2000 queries, tie-aware recall, best-of-3). Our MS MARCO is Cohere 1024-d.
 - The end-to-end 4-bit numbers will change after the harness is aligned with the paper's TF32 selection and folded rotation.
 - Small-batch (100) numbers were measured under CPU contention and are not usable.
+- The b1 sign-code filter of Variant B is emulated on sm_120 (table above); on Blackwell it would need the same int8 rewrite before it can be claimed there.
 - On A100, ordinary fp16 exact distances read from HBM do not benefit from Tensor Cores (padded-M fp16 MMA ties with CUDA cores). Tensor Cores help only where per-candidate work, not bytes, is the bottleneck: the 4-bit decode and the 1-bit estimate. This is consistent with the draft's cost model and should be stated that way.
 
 ## 5. Related-work positioning

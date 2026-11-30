@@ -648,6 +648,56 @@ __device__ __forceinline__ void tc4_tile(const unsigned char* __restrict__ X, in
     }
 }
 
+// The same distance on int8 MMAs, for parts where int4 MMA is emulated. On sm_90
+// and sm_120 ptxas lowers mma .u4 to two IMMA.U8 plus a dozen LOP3/SHF per call
+// (and .b1 to four), so the nibbles are widened here instead, once per code
+// word: w & 0x0F0F0F0F holds coordinates 8w+{0,2,4,6} and (w >> 4) & 0x0F0F0F0F
+// the odd ones, three ALU ops for eight values against the decode's thirty-two.
+// Candidates go on M (sixteen a warp, g and g+8), the query on N as byte planes:
+// column 0 = qq >> 8 (high 4 bits), 1 = ones (sum of n), 2 = qq & 255; plane
+// word 2w holds the even coordinates of code word w and 2w+1 the odd ones.
+// m16n8k32 .u8: a0/a1 = rows g/g+8 k[4t,4t+4), a2/a3 = k[16+4t, ..); b0/b1 = col g
+// the same k ranges; c0,c1 = row g cols 2t,2t+1, c2,c3 = row g+8.
+#define TC8_COLS 3
+__device__ __forceinline__ void mma_u8(int* c, unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+                                       unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.u8.s32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+// One warp, 16 candidates k_v[base..base+16). On return lanes with t == 0 hold,
+// for candidate base+g: r[0] = high-plane sum, r[1] = sum n, r[2] = low-plane sum;
+// and r[3..5] the same for candidate base+g+8.
+__device__ __forceinline__ void tc8_tile(const unsigned char* __restrict__ X, int dim,
+                                         const unsigned* __restrict__ qb, int qbstride,
+                                         const int* k_v, int base, int n, int lane, int* r) {
+    const int g = lane >> 2, t = lane & 3;
+    const int va = (base + g < n) ? k_v[base + g] : k_v[base];
+    const int vb = (base + g + 8 < n) ? k_v[base + g + 8] : k_v[base];
+    const size_t row = (size_t)(dim >> 1);
+    const uint4* pa = reinterpret_cast<const uint4*>(X + (size_t)va * row) + t;
+    const uint4* pb = reinterpret_cast<const uint4*>(X + (size_t)vb * row) + t;
+    const unsigned* brow = qb + (g < TC8_COLS ? g : 0) * qbstride;
+    int c[4] = {0, 0, 0, 0};
+    const int nk = dim >> 7;
+    for (int k = 0; k < nk; ++k) {
+        const uint4 xa = __ldg(pa + k * 4), xb = __ldg(pb + k * 4);
+        const uint4* qp = reinterpret_cast<const uint4*>(brow + 2 * (k * 16 + 4 * t));
+        uint4 q0 = qp[0], q1 = qp[1];
+        if (g >= TC8_COLS) { q0 = make_uint4(0, 0, 0, 0); q1 = q0; }
+        const unsigned wa[4] = {xa.x, xa.y, xa.z, xa.w}, wb[4] = {xb.x, xb.y, xb.z, xb.w};
+        const unsigned qq[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            mma_u8(c, wa[j] & 0x0F0F0F0Fu, wb[j] & 0x0F0F0F0Fu,
+                   (wa[j] >> 4) & 0x0F0F0F0Fu, (wb[j] >> 4) & 0x0F0F0F0Fu, qq[2 * j], qq[2 * j + 1]);
+    }
+    const int la = __shfl_down_sync(0xffffffffu, c[0], 1);   // lane t=1, col 2: low plane
+    const int lb = __shfl_down_sync(0xffffffffu, c[2], 1);
+    r[0] = c[0]; r[1] = c[1]; r[2] = la; r[3] = c[2]; r[4] = c[3]; r[5] = lb;
+}
+
 template <typename XT>
 struct Resident { static const int BLOCKS = 10; };          // fp32 and fp16
 template <> struct Resident<nib4> { static const int BLOCKS = 12; };
@@ -719,6 +769,7 @@ void advance_kernel(const XT* __restrict__ X,
     int* k_v = nullptr; int* k_nidx = nullptr; int* k_slot = nullptr; int* k_st = nullptr;
     unsigned* qrow = nullptr;
     const int qstride = (dim >> 3) + 16;            // words a row, padded off the banks
+    const int qbstride = (dim >> 2) + 8;            // int8 path: words a byte plane
     if (TC) {
         size_t off = (size_t)((p_claim + nsort) - (unsigned char*)smem);
         off = (off + 15) & ~(size_t)15;
@@ -793,8 +844,24 @@ void advance_kernel(const XT* __restrict__ X,
                 r1 |= (unsigned)((qq >> 4) & 15) << (4 * i);
                 r2 |= (unsigned)(qq & 15) << (4 * i);
             }
-            qrow[0 * qstride + w] = r0; qrow[1 * qstride + w] = r1;
-            qrow[2 * qstride + w] = r2; qrow[3 * qstride + w] = 0x11111111u;
+            if (tc4 == 2) {
+                // byte planes: word 2w = even coordinates, 2w+1 = odd
+                unsigned h0 = 0u, h1 = 0u, l0 = 0u, l1 = 0u;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float x = Qv[(size_t)q * dim + w * 8 + i];
+                    const int qq = min(4095, max(0, __float2int_rn((x - qlo) * qinv)));
+                    const int sh = 8 * (i >> 1);
+                    if (i & 1) { h1 |= (unsigned)(qq >> 8) << sh; l1 |= (unsigned)(qq & 255) << sh; }
+                    else       { h0 |= (unsigned)(qq >> 8) << sh; l0 |= (unsigned)(qq & 255) << sh; }
+                }
+                qrow[0 * qbstride + 2 * w] = h0; qrow[0 * qbstride + 2 * w + 1] = h1;
+                qrow[1 * qbstride + 2 * w] = 0x01010101u; qrow[1 * qbstride + 2 * w + 1] = 0x01010101u;
+                qrow[2 * qbstride + 2 * w] = l0; qrow[2 * qbstride + 2 * w + 1] = l1;
+            } else {
+                qrow[0 * qstride + w] = r0; qrow[1 * qstride + w] = r1;
+                qrow[2 * qstride + w] = r2; qrow[3 * qstride + w] = 0x11111111u;
+            }
         }
         atomicAdd(&s_tsum, part);
         __syncthreads();
@@ -961,29 +1028,44 @@ void advance_kernel(const XT* __restrict__ X,
             const int nc = s_nc, wid = tid >> 5, l32 = tid & 31;
             const float qlo = s_tlo, qdel = s_tdel;
             const long long qsum8 = 8ll * (long long)s_tsum;
-            for (int base = wid * 8; base < nc; base += (BLOCK / 32) * 8) {
-                int r[8];
-                tc4_tile(reinterpret_cast<const unsigned char*>(X), dim, qrow, qstride,
-                         k_v, base, nc, l32, r);
-                if (l32 < 4) {
-                    #pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-                        const int idx = base + 2 * l32 + h;
-                        if (idx >= nc) continue;
-                        const int* rr = r + 4 * h;
-                        const long long S = 256ll * rr[0] + 16ll * rr[1] + (long long)rr[2];
-                        const long long sn = (long long)rr[3] - 8ll * dim;
-                        const float acc = qlo * (float)sn + qdel * (float)(S - qsum8);
-                        const int v = k_v[idx];
-                        const float d = 1.f - (xscale ? xscale[v] : 1.f) * acc;
-                        const int slot = k_slot[idx];
-                        if (slot >= 0 && k_st[idx] == CACHE_MINE) {
-                            cache_publish(cid, cdd, slot, v, cache_epoch, d);
-                            atomicAdd(&ctr[5], 1);
+            auto finish = [&](int idx, long long S, long long sn_raw) {
+                const long long sn = sn_raw - 8ll * dim;
+                const float acc = qlo * (float)sn + qdel * (float)(S - qsum8);
+                const int v = k_v[idx];
+                const float d = 1.f - (xscale ? xscale[v] : 1.f) * acc;
+                const int slot = k_slot[idx];
+                if (slot >= 0 && k_st[idx] == CACHE_MINE) {
+                    cache_publish(cid, cdd, slot, v, cache_epoch, d);
+                    atomicAdd(&ctr[5], 1);
+                }
+                atomicAdd(&ctr[1], 1);
+                const int ni = k_nidx[idx];
+                c_id[ni] = v; c_d[ni] = d; c_l[ni] = plin;
+            };
+            if (tc4 == 2) {
+                for (int base = wid * 16; base < nc; base += (BLOCK / 32) * 16) {
+                    int r[6];
+                    tc8_tile(reinterpret_cast<const unsigned char*>(X), dim, qrow, qbstride,
+                             k_v, base, nc, l32, r);
+                    if ((l32 & 3) == 0) {
+                        const int g = l32 >> 2;
+                        if (base + g < nc)     finish(base + g, 256ll * r[0] + r[2], r[1]);
+                        if (base + g + 8 < nc) finish(base + g + 8, 256ll * r[3] + r[5], r[4]);
+                    }
+                }
+            } else {
+                for (int base = wid * 8; base < nc; base += (BLOCK / 32) * 8) {
+                    int r[8];
+                    tc4_tile(reinterpret_cast<const unsigned char*>(X), dim, qrow, qstride,
+                             k_v, base, nc, l32, r);
+                    if (l32 < 4) {
+                        #pragma unroll
+                        for (int h = 0; h < 2; ++h) {
+                            const int idx = base + 2 * l32 + h;
+                            if (idx >= nc) continue;
+                            const int* rr = r + 4 * h;
+                            finish(idx, 256ll * rr[0] + 16ll * rr[1] + (long long)rr[2], rr[3]);
                         }
-                        atomicAdd(&ctr[1], 1);
-                        const int ni = k_nidx[idx];
-                        c_id[ni] = v; c_d[ni] = d; c_l[ni] = plin;
                     }
                 }
             }
@@ -1194,7 +1276,9 @@ static int g_tc4 = 0;                  // Tensor Core 4-bit expansion, set from 
 static void set_tc4(int64_t on) { g_tc4 = (int)on; }
 static inline size_t shmem_tc4(int dim, int Dmax) {
     int nsort = 2; while (nsort < Dmax && nsort < MAXD) nsort <<= 1;
-    return 16 + (size_t)nsort * 4 * 4 + (size_t)TC4_ROWS * ((dim >> 3) + 16) * 4;
+    const size_t u4 = (size_t)TC4_ROWS * ((dim >> 3) + 16) * 4;
+    const size_t u8 = (size_t)TC8_COLS * ((dim >> 2) + 8) * 4;
+    return 16 + (size_t)nsort * 4 * 4 + (u4 > u8 ? u4 : u8);
 }
 static inline size_t shmem_advance(int dim, int Dmax, int L, size_t qb) {
     int nsort = 2; while (nsort < Dmax && nsort < MAXD) nsort <<= 1;
@@ -1368,7 +1452,7 @@ void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
                     "cache: contiguous int32 / float32");
         TORCH_CHECK((Hc & (Hc - 1)) == 0, "cache size must be a power of two");
     }
-    const bool tc4 = g_tc4 && xbits == 4 && X.scalar_type() == torch::kUInt8;
+    const int tc4 = (xbits == 4 && X.scalar_type() == torch::kUInt8) ? g_tc4 : 0;
     if (tc4) {
         TORCH_CHECK(dim % 128 == 0, "the Tensor Core 4-bit path needs d % 128 == 0");
         TORCH_CHECK(metric == METRIC_IP, "the Tensor Core 4-bit path is inner product only");
@@ -1413,7 +1497,7 @@ void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
                   ncode ? cmu.data_ptr<float>() : nullptr,
                   ncode, (float)code_margin,
                   deg.numel() ? deg.data_ptr<int>() : nullptr, Dmax,
-                  xscale.numel() ? xscale.data_ptr<float>() : nullptr, (int)tc4);
+                  xscale.numel() ? xscale.data_ptr<float>() : nullptr, tc4);
     C10_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1579,7 +1663,7 @@ static std::vector<int64_t> occupancy(int64_t dim, int64_t Dmax, int64_t L,
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     mod.def("init_states", &init_states, "initialise per-branch search states");
     mod.def("advance",     &advance,     "advance each branch by delta expansions");
-    mod.def("set_tc4",     &set_tc4,     "route 4-bit expansion through the Tensor Core path");
+    mod.def("set_tc4",     &set_tc4,     "4-bit expansion on Tensor Cores: 0 off, 1 int4 MMA (native on sm_80), 2 int8 MMA (native on sm_80/90/120)");
     mod.def("merge_branches", &merge_branches,
             "dedup by id and take the k nearest, one block per query");
     mod.def("occupancy", &occupancy,

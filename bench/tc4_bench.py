@@ -12,6 +12,8 @@ ap.add_argument("--eps", type=float, nargs="+", default=[0.0, 0.05, 0.1, 0.2])
 ap.add_argument("--depth", type=int, default=32)
 ap.add_argument("--repeats", type=int, default=3)
 ap.add_argument("--out", default=None)
+ap.add_argument("--modes", type=int, nargs="+", default=[0, 1, 2])
+ap.add_argument("--check-mode", type=int, default=2)
 a = ap.parse_args()
 torch.backends.cuda.matmul.allow_tf32 = True
 E.overflow_guard(False)
@@ -27,7 +29,7 @@ g = torch.Generator(device="cpu").manual_seed(0)
 pool = torch.randperm(N, generator=g)[:4096].sort().values.cuda()
 cat = X[pool].contiguous()
 def run(Qb, V, L, eps, tc):
-    E.ext().set_tc4(1 if tc else 0)
+    E.ext().set_tc4(int(tc))
     seeds = pool[(Qb @ cat.T).topk(V, dim=1).indices].to(torch.int32)
     Qr = E.rotate_queries(Qb, rot)
     ids, dist, st = E.search(codes, G, Qr, seeds, k=10, L=L, B=64, metric=E.METRIC_IP,
@@ -38,7 +40,7 @@ def run(Qb, V, L, eps, tc):
 rec = lambda ids, g_: (ids[:, :, None].long() == g_[:, None, :]).any(-1).float().mean().item()
 if a.mode == "check":
     Qb = Q[:500]
-    fin, st = run(Qb, 8, 12, 0.1, True)
+    fin, st = run(Qb, 8, 12, 0.1, a.check_mode)
     ids = st.ids.reshape(len(Qb), -1).long(); dd = st.dist.reshape(len(Qb), -1)
     Qr = E.rotate_queries(Qb, rot)
     lo = Qr.min(1, keepdim=True).values; hi = Qr.max(1, keepdim=True).values
@@ -57,7 +59,7 @@ if a.mode == "check":
     print(f"entries {len(got)}: match TC formula {(e_tc < 1e-4).float().mean():.4f} | match fp16-team formula {(e_fp < 1e-4).float().mean():.4f} "
           f"| either {((e_tc < 1e-4) | (e_fp < 1e-4)).float().mean():.4f} | max err TC {e_tc.min().item() if False else e_tc.max().item():.2e}")
     print(f"TC formula vs fp16-team formula rms {(d_tc - d_fp).pow(2).mean().sqrt():.2e}, spread {d_fp.std():.2e}")
-    for tc in [False, True]:
+    for tc in [0, 1, 2]:
         fin, st = run(Q[:2000], 8, 12, 0.1, tc)
         print(f"tc={tc}: recall@10 after rescore {rec(fin, gt[:2000]):.4f}  evals/q {st.dist_evals.sum().item()/2000:.0f}")
 else:
@@ -66,7 +68,7 @@ else:
         for V in a.V:
             for L in a.L:
                 for eps in a.eps:
-                    for tc in [False, True]:
+                    for tc in a.modes:
                         tt, fins = 0.0, []
                         for s in range(0, len(Q), nb):
                             Qb = Q[s:s + nb]
@@ -78,7 +80,7 @@ else:
                             tt += best; fins.append(fin)
                             if nb < len(Q) and s // nb >= 9: break
                         fin = torch.cat(fins)
-                        r_ = dict(arm="4bit_tc" if tc else "4bit", batch=nb, V=V, L=L, eps=eps,
+                        r_ = dict(arm={0: "4bit", 1: "4bit_tc_u4", 2: "4bit_tc_i8"}[tc], batch=nb, V=V, L=L, eps=eps,
                                   recall10=round(rec(fin, gt[:len(fin)]), 4), qps=round(len(fin) / tt, 1),
                                   evals_per_q=round(st.dist_evals.sum().item() / Qb.shape[0], 1))
                         print(json.dumps(r_), flush=True)
