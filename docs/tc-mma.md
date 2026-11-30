@@ -90,6 +90,25 @@ Microbench (estimator only, A100): the u4 and i8 forms both reach about 1.78 TB/
 
 8-bit vs 12-bit query: no measurable difference after the fp16 rescore. Top-10 overlap with the fp16-query reference is 0.997–0.999 at 8 bits and 1.0 at 12 bits; recall@10 after rescoring is identical. 12 bits costs nothing extra, so it is the default.
 
+
+**Update — occupancy split and fused rescore (A100, MS MARCO 1M, Cohere d=1024).**
+
+Two changes:
+- **Separate instantiation for the Tensor Core path** (`advance_tc_kernel`, `__launch_bounds__(128, 8)`, 64 registers). At the narrow arm's 12 blocks (40 registers) its tile state spilled to the stack. The CUDA-core nib4 kernel keeps 12 blocks and has the TC code compiled out.
+- **The rescore as one kernel** (`rerank_fused`, one block per query): dedup by id, then the top `depth` by the 4-bit score, then the fp16 rescore, then top-k. It took 20.1 ms at a batch of 10,000 as torch launches and now takes 0.9–1.3 ms. The top-10 set is identical for 99.8% of queries (the difference is which copy of a node held by several branches is kept), and recall is unchanged.
+
+The same fused rescore is used for both 4-bit arms below. Batch 10,000; interpolated Pareto QPS; times include seed selection, rotation, search and rescore:
+
+| recall@10 | CAGRA fp16 | SWANN fp16 (orig) | SWANN 4-bit (CUDA cores) | **SWANN 4-bit + int8 TC** | vs CAGRA | vs 4-bit |
+|---|---:|---:|---:|---:|---:|---:|
+| 0.95 | 284k | 348k | 528k | **905k** | 3.19x | 1.71x |
+| 0.99 | 86k | 133k | 213k | **358k** | 4.16x | 1.68x |
+| 0.995 | 49k | 96k | 150k | **269k** | 5.47x | 1.80x |
+
+Caveats:
+- **Batch 100 is not reported.** Another process ran on the GPU outside our measurement lock (logged), and batch-100 timings moved by 2.4x with it. In isolation the 4-bit int8-TC pipeline runs about 1.25 ms per batch of 100 at V=8, ε=0.1 (about 80k QPS).
+- **The CAGRA numbers came from an earlier, quiet run.** Interference during the SWANN runs could only lower the SWANN-to-CAGRA ratios, not raise them.
+
 ## 3. Variant B: fp16 traversal with a Tensor Core prefilter (supporting result)
 
 Code: `swann` main-line kernel, branch `tc-two-phase` (on top of `main`): `warp_code_tile`, `advance2_kernel`, `team_dist_ahead`. Not yet ported to `gpuann`.

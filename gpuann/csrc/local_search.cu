@@ -671,7 +671,8 @@ __device__ __forceinline__ void mma_u8(int* c, unsigned a0, unsigned a1, unsigne
 // and r[3..5] the same for candidate base+g+8.
 __device__ __forceinline__ void tc8_tile(const unsigned char* __restrict__ X, int dim,
                                          const unsigned* __restrict__ qb, int qbstride,
-                                         const int* k_v, int base, int n, int lane, int* r) {
+                                         const int* k_v, int base, int n, int lane,
+                                         int& hA, int& nA, int& lA, int& hB, int& nB, int& lB) {
     const int g = lane >> 2, t = lane & 3;
     const int va = (base + g < n) ? k_v[base + g] : k_v[base];
     const int vb = (base + g + 8 < n) ? k_v[base + g + 8] : k_v[base];
@@ -695,18 +696,20 @@ __device__ __forceinline__ void tc8_tile(const unsigned char* __restrict__ X, in
     }
     const int la = __shfl_down_sync(0xffffffffu, c[0], 1);   // lane t=1, col 2: low plane
     const int lb = __shfl_down_sync(0xffffffffu, c[2], 1);
-    r[0] = c[0]; r[1] = c[1]; r[2] = la; r[3] = c[2]; r[4] = c[3]; r[5] = lb;
+    hA = c[0]; nA = c[1]; lA = la; hB = c[2]; nB = c[3]; lB = lb;
 }
 
 template <typename XT>
 struct Resident { static const int BLOCKS = 10; };          // fp32 and fp16
-template <> struct Resident<nib4> { static const int BLOCKS = 12; };
+#ifndef NIB4_RESIDENT
+#define NIB4_RESIDENT 12
+#endif
+template <> struct Resident<nib4> { static const int BLOCKS = NIB4_RESIDENT; };
 template <> struct Resident<nib2> { static const int BLOCKS = 12; };
 template <> struct Resident<nib1> { static const int BLOCKS = 12; };
 
-template <int TEAM, typename XT>
-__global__ __launch_bounds__(BLOCK, Resident<XT>::BLOCKS)
-void advance_kernel(const XT* __restrict__ X,
+template <int TEAM, typename XT, bool TCK>
+__device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                                const int*   __restrict__ G,
                                const float* __restrict__ Qv,
                                int* ids, float* dist, unsigned char* expd,
@@ -765,7 +768,7 @@ void advance_kernel(const XT* __restrict__ X,
     // Tensor Core 4-bit path: the fresh candidates of one expansion and the
     // query's 12-bit nibble rows, 16-byte aligned for the uint4 loads.
     constexpr bool NIB4 = std::is_same<XT, nib4>::value;
-    const bool TC = NIB4 && tc4;
+    const bool TC = NIB4 && TCK && tc4;   // compiled out of the CUDA-core instantiation
     int* k_v = nullptr; int* k_nidx = nullptr; int* k_slot = nullptr; int* k_st = nullptr;
     unsigned* qrow = nullptr;
     const int qstride = (dim >> 3) + 16;            // words a row, padded off the banks
@@ -1044,13 +1047,13 @@ void advance_kernel(const XT* __restrict__ X,
             };
             if (tc4 == 2) {
                 for (int base = wid * 16; base < nc; base += (BLOCK / 32) * 16) {
-                    int r[6];
+                    int hA, nA, lA, hB, nB, lB;
                     tc8_tile(reinterpret_cast<const unsigned char*>(X), dim, qrow, qbstride,
-                             k_v, base, nc, l32, r);
+                             k_v, base, nc, l32, hA, nA, lA, hB, nB, lB);
                     if ((l32 & 3) == 0) {
                         const int g = l32 >> 2;
-                        if (base + g < nc)     finish(base + g, 256ll * r[0] + r[2], r[1]);
-                        if (base + g + 8 < nc) finish(base + g + 8, 256ll * r[3] + r[5], r[4]);
+                        if (base + g < nc)     finish(base + g, 256ll * hA + lA, nA);
+                        if (base + g + 8 < nc) finish(base + g + 8, 256ll * hB + lB, nB);
                     }
                 }
             } else {
@@ -1259,6 +1262,56 @@ void advance_kernel(const XT* __restrict__ X,
         qid[i] = s_id[i]; qd[i] = s_d[i]; qe[i] = s_e[i]; ql[i] = s_l[i];
     }
 }
+
+template <int TEAM, typename XT>
+__global__ __launch_bounds__(BLOCK, Resident<XT>::BLOCKS)
+void advance_kernel(const XT* __restrict__ X,
+                               const int*   __restrict__ G,
+                               const float* __restrict__ Qv,
+                               int* ids, float* dist, unsigned char* expd,
+                               unsigned char* lin, int* visited, int* counters,
+                               int dim, int D, int J, int L, int H,
+                               int metric, int delta, int max_expansions,
+                               int policy, int V, float stop_eps, int kstop,
+                               int* cache_id, float* cache_d, int Hc, float* bound,
+                               int cache_epoch,
+                               int exclusive, int stall_patience,
+                               float crowd_frac, const int* active,
+                               const int* __restrict__ codes,
+                               const float* __restrict__ alpha,
+                               const float* __restrict__ cmu,
+                               int cwords, float cmargin,
+                               const int* __restrict__ deg, int Dmax,
+                               const float* __restrict__ xscale, int tc4) { advance_body<TEAM, XT, false>(X, G, Qv, ids, dist, expd, lin, visited, counters, dim, D, J, L, H, metric, delta, max_expansions, policy, V, stop_eps, kstop, cache_id, cache_d, Hc, bound, cache_epoch, exclusive, stall_patience, crowd_frac, active, codes, alpha, cmu, cwords, cmargin, deg, Dmax, xscale, tc4); }
+
+// The Tensor Core 4-bit path wants registers more than blocks: at the narrow
+// arm's 12 blocks (40 registers) its tile state spills to the stack, and at 8
+// blocks (64 registers) the search runs 12-36% faster on an A100 while the
+// CUDA-core nib4 path is fastest at 12. So it is its own instantiation.
+#ifndef TC_RESIDENT
+#define TC_RESIDENT 8
+#endif
+template <int TEAM, typename XT>
+__global__ __launch_bounds__(BLOCK, TC_RESIDENT)
+void advance_tc_kernel(const XT* __restrict__ X,
+                               const int*   __restrict__ G,
+                               const float* __restrict__ Qv,
+                               int* ids, float* dist, unsigned char* expd,
+                               unsigned char* lin, int* visited, int* counters,
+                               int dim, int D, int J, int L, int H,
+                               int metric, int delta, int max_expansions,
+                               int policy, int V, float stop_eps, int kstop,
+                               int* cache_id, float* cache_d, int Hc, float* bound,
+                               int cache_epoch,
+                               int exclusive, int stall_patience,
+                               float crowd_frac, const int* active,
+                               const int* __restrict__ codes,
+                               const float* __restrict__ alpha,
+                               const float* __restrict__ cmu,
+                               int cwords, float cmargin,
+                               const int* __restrict__ deg, int Dmax,
+                               const float* __restrict__ xscale, int tc4) { advance_body<TEAM, XT, true>(X, G, Qv, ids, dist, expd, lin, visited, counters, dim, D, J, L, H, metric, delta, max_expansions, policy, V, stop_eps, kstop, cache_id, cache_d, Hc, bound, cache_epoch, exclusive, stall_patience, crowd_frac, active, codes, alpha, cmu, cwords, cmargin, deg, Dmax, xscale, tc4); }
+
 
 // Shared memory a block needs: the query vector, plus the queue and candidate
 // buffers at their actual widths. Must match the carve-up in the kernels.
@@ -1480,24 +1533,45 @@ void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
     }
     dim3 grid = nact ? dim3(nact, 1) : dim3(J, ids.size(0));
     auto stream = at::cuda::getCurrentCUDAStream();
-    DISPATCH_TEAM(team_size, advance_kernel, grid, shm, stream,
-                  X, xbits, G.data_ptr<int>(), Qv.data_ptr<float>(),
-                  ids.data_ptr<int>(), dist.data_ptr<float>(), expd.data_ptr<unsigned char>(),
-                  lin.data_ptr<unsigned char>(), visited.data_ptr<int>(), counters.data_ptr<int>(),
-                  dim, D, J, L, H, (int)metric, (int)delta, (int)max_expansions,
-                  (int)policy, (int)V_in, (float)stop_eps, (int)kstop,
-                  Hc ? cache_id.data_ptr<int>() : nullptr,
-                  Hc ? cache_d.data_ptr<float>() : nullptr, Hc,
-                  bound.numel() ? bound.data_ptr<float>() : nullptr,
-                  (int)cache_epoch, (int)exclusive,
-                  (int)stall_patience, (float)crowd_frac,
-                  nact ? active.data_ptr<int>() : nullptr,
-                  ncode ? codes.data_ptr<int>() : nullptr,
-                  ncode ? alpha.data_ptr<float>() : nullptr,
-                  ncode ? cmu.data_ptr<float>() : nullptr,
-                  ncode, (float)code_margin,
-                  deg.numel() ? deg.data_ptr<int>() : nullptr, Dmax,
-                  xscale.numel() ? xscale.data_ptr<float>() : nullptr, tc4);
+    if (tc4) {
+        DISPATCH_TEAM(team_size, advance_tc_kernel, grid, shm, stream,
+                      X, xbits, G.data_ptr<int>(), Qv.data_ptr<float>(),
+                      ids.data_ptr<int>(), dist.data_ptr<float>(), expd.data_ptr<unsigned char>(),
+                      lin.data_ptr<unsigned char>(), visited.data_ptr<int>(), counters.data_ptr<int>(),
+                      dim, D, J, L, H, (int)metric, (int)delta, (int)max_expansions,
+                      (int)policy, (int)V_in, (float)stop_eps, (int)kstop,
+                      Hc ? cache_id.data_ptr<int>() : nullptr,
+                      Hc ? cache_d.data_ptr<float>() : nullptr, Hc,
+                      bound.numel() ? bound.data_ptr<float>() : nullptr,
+                      (int)cache_epoch, (int)exclusive,
+                      (int)stall_patience, (float)crowd_frac,
+                      nact ? active.data_ptr<int>() : nullptr,
+                      ncode ? codes.data_ptr<int>() : nullptr,
+                      ncode ? alpha.data_ptr<float>() : nullptr,
+                      ncode ? cmu.data_ptr<float>() : nullptr,
+                      ncode, (float)code_margin,
+                      deg.numel() ? deg.data_ptr<int>() : nullptr, Dmax,
+                      xscale.numel() ? xscale.data_ptr<float>() : nullptr, tc4);
+    } else {
+        DISPATCH_TEAM(team_size, advance_kernel, grid, shm, stream,
+                      X, xbits, G.data_ptr<int>(), Qv.data_ptr<float>(),
+                      ids.data_ptr<int>(), dist.data_ptr<float>(), expd.data_ptr<unsigned char>(),
+                      lin.data_ptr<unsigned char>(), visited.data_ptr<int>(), counters.data_ptr<int>(),
+                      dim, D, J, L, H, (int)metric, (int)delta, (int)max_expansions,
+                      (int)policy, (int)V_in, (float)stop_eps, (int)kstop,
+                      Hc ? cache_id.data_ptr<int>() : nullptr,
+                      Hc ? cache_d.data_ptr<float>() : nullptr, Hc,
+                      bound.numel() ? bound.data_ptr<float>() : nullptr,
+                      (int)cache_epoch, (int)exclusive,
+                      (int)stall_patience, (float)crowd_frac,
+                      nact ? active.data_ptr<int>() : nullptr,
+                      ncode ? codes.data_ptr<int>() : nullptr,
+                      ncode ? alpha.data_ptr<float>() : nullptr,
+                      ncode ? cmu.data_ptr<float>() : nullptr,
+                      ncode, (float)code_margin,
+                      deg.numel() ? deg.data_ptr<int>() : nullptr, Dmax,
+                      xscale.numel() ? xscale.data_ptr<float>() : nullptr, tc4);
+    }
     C10_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1513,6 +1587,142 @@ void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
 // Duplicates arise because branches share a distance table: a node two branches
 // both hold was scored once, so its copies carry the same distance, and
 // dropping all but one of them is a dedup and not a choice.
+
+
+// ---------------------------------------------------------------------------
+// The rescore in one launch, one block per query.
+//
+// engine.rerank does it in torch, 256 queries a chunk: a sort for the dedup, a
+// scatter, a top-k by the narrow score, a gather of the fp16 rows, a product,
+// a second top-k -- ten-odd launches a chunk, forty chunks at a batch of 10^4.
+// Measured on MS MARCO 1M at V = 8: 20 ms against the int8 search's own 20.
+// The work itself is 32 fp16 rows a query. Same definition as engine.rerank: a
+// node held by several branches counts once, the `depth` best by the narrow
+// score are rescored against Xf, the k best of those are returned.
+#define RR_BLOCK 128
+#define RR_MAXN  2048
+__device__ __forceinline__ void rr_sort(unsigned long long* key, int n, int tid) {
+    for (int k = 2; k <= n; k <<= 1)
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < n; i += RR_BLOCK) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const bool asc = (i & k) == 0;
+                    const unsigned long long a = key[i], b = key[ixj];
+                    if ((a > b) == asc) { key[i] = b; key[ixj] = a; }
+                }
+            }
+            __syncthreads();
+        }
+}
+// distances are >= 0 for IP on normalised data only up to rounding, so order the
+// float bits monotonically before packing them over the id
+__device__ __forceinline__ unsigned fkey(float f) {
+    const unsigned u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+__global__ void __launch_bounds__(RR_BLOCK)
+rerank_kernel(const int* __restrict__ ids, const float* __restrict__ dist, int n,
+              const __half* __restrict__ Xf, const float* __restrict__ Qv, int dim,
+              int depth, int k, int* __restrict__ out_ids, float* __restrict__ out_d) {
+    __shared__ unsigned long long key[RR_MAXN];
+    __shared__ float rd[64];
+    __shared__ int   ri[64];
+    const int q = blockIdx.x, tid = threadIdx.x;
+    int np = 1; while (np < n) np <<= 1;
+    // 1) by id, so copies of a node are adjacent; key = id | narrow-dist bits
+    for (int i = tid; i < np; i += RR_BLOCK) {
+        unsigned long long kk = ~0ull;
+        if (i < n) {
+            const int id = ids[(size_t)q * n + i];
+            if (id >= 0) kk = ((unsigned long long)(unsigned)id << 32) | fkey(dist[(size_t)q * n + i]);
+        }
+        key[i] = kk;
+    }
+    __syncthreads();
+    rr_sort(key, np, tid);
+    // 2) keep the first copy of each id (its smallest narrow distance), re-key by
+    //    (distance, id) and sort again: the head is the `depth` best distinct nodes
+    unsigned long long nk[RR_MAXN / RR_BLOCK];
+    #pragma unroll
+    for (int r = 0; r < RR_MAXN / RR_BLOCK; ++r) {
+        const int i = tid + r * RR_BLOCK;
+        nk[r] = ~0ull;
+        if (i < np) {
+            const unsigned long long a = key[i];
+            const bool live = (a != ~0ull) && (i == 0 || (key[i - 1] >> 32) != (a >> 32));
+            if (live) nk[r] = ((a & 0xffffffffull) << 32) | (a >> 32);
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int r = 0; r < RR_MAXN / RR_BLOCK; ++r) {
+        const int i = tid + r * RR_BLOCK;
+        if (i < np) key[i] = nk[r];
+    }
+    __syncthreads();
+    rr_sort(key, np, tid);
+    const int nd = min(depth, min(np, 64));
+    // 3) exact distance of the head, one warp a candidate, 16-byte loads
+    const int wid = tid >> 5, lane = tid & 31;
+    for (int c = wid; c < nd; c += RR_BLOCK / 32) {
+        const unsigned long long a = key[c];
+        float acc = 0.f;
+        int id = -1;
+        if (a != ~0ull) {
+            id = (int)(a & 0xffffffffull);
+            const __half* x = Xf + (size_t)id * dim;
+            for (int b = lane * 8; b < dim; b += 256) {
+                const uint4 raw = __ldg(reinterpret_cast<const uint4*>(x + b));
+                const __half2* h = reinterpret_cast<const __half2*>(&raw);
+                const float4 q0 = __ldg(reinterpret_cast<const float4*>(Qv + (size_t)q * dim + b));
+                const float4 q1 = __ldg(reinterpret_cast<const float4*>(Qv + (size_t)q * dim + b + 4));
+                float2 f;
+                f = __half22float2(h[0]); acc += q0.x * f.x + q0.y * f.y;
+                f = __half22float2(h[1]); acc += q0.z * f.x + q0.w * f.y;
+                f = __half22float2(h[2]); acc += q1.x * f.x + q1.y * f.y;
+                f = __half22float2(h[3]); acc += q1.z * f.x + q1.w * f.y;
+            }
+            for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+        }
+        if (lane == 0) { rd[c] = (id >= 0) ? 1.f - acc : FLT_MAX; ri[c] = id; }
+    }
+    __syncthreads();
+    // 4) k best of the head by exact distance (ties by id), selection in thread 0
+    if (tid == 0) {
+        for (int o = 0; o < k; ++o) {
+            int best = -1;
+            for (int c = 0; c < nd; ++c) {
+                if (ri[c] < 0 || rd[c] == FLT_MAX) continue;
+                if (best < 0 || rd[c] < rd[best] || (rd[c] == rd[best] && ri[c] < ri[best])) best = c;
+            }
+            out_ids[(size_t)q * k + o] = best >= 0 ? ri[best] : -1;
+            out_d[(size_t)q * k + o]   = best >= 0 ? rd[best] : FLT_MAX;
+            if (best >= 0) rd[best] = FLT_MAX;
+        }
+    }
+}
+
+std::vector<at::Tensor> rerank_fused(at::Tensor ids, at::Tensor dist, at::Tensor Xf,
+                                     at::Tensor Qv, int64_t depth, int64_t k) {
+    TORCH_CHECK(ids.is_cuda() && ids.scalar_type() == at::kInt && ids.dim() == 2, "ids: cuda int32 [Q, n]");
+    TORCH_CHECK(dist.scalar_type() == at::kFloat && dist.sizes() == ids.sizes(), "dist: float [Q, n]");
+    TORCH_CHECK(Xf.scalar_type() == at::kHalf && Xf.is_contiguous(), "Xf: contiguous fp16");
+    TORCH_CHECK(Qv.scalar_type() == at::kFloat && Qv.is_contiguous(), "Qv: contiguous fp32");
+    const int Q = ids.size(0), n = ids.size(1), dim = Xf.size(1);
+    TORCH_CHECK(n <= RR_MAXN, "rerank_fused: at most ", RR_MAXN, " queue entries a query");
+    TORCH_CHECK(depth <= 64 && k <= depth, "rerank_fused: k <= depth <= 64");
+    TORCH_CHECK(dim % 256 == 0, "rerank_fused: d % 256 == 0");
+    ids = ids.contiguous(); dist = dist.contiguous();
+    auto oi = at::empty({Q, k}, ids.options());
+    auto od = at::empty({Q, k}, dist.options());
+    rerank_kernel<<<Q, RR_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
+        ids.data_ptr<int>(), dist.data_ptr<float>(), n,
+        (const __half*)Xf.data_ptr<at::Half>(), Qv.data_ptr<float>(), dim,
+        (int)depth, (int)k, oi.data_ptr<int>(), od.data_ptr<float>());
+    C10_CUDA_CHECK(cudaGetLastError());
+    return {oi, od};
+}
 
 #define MERGE_BLOCK 256
 
@@ -1663,6 +1873,7 @@ static std::vector<int64_t> occupancy(int64_t dim, int64_t Dmax, int64_t L,
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     mod.def("init_states", &init_states, "initialise per-branch search states");
     mod.def("advance",     &advance,     "advance each branch by delta expansions");
+    mod.def("rerank_fused", &rerank_fused, "dedup + narrow top-depth + fp16 rescore + top-k, one block per query");
     mod.def("set_tc4",     &set_tc4,     "4-bit expansion on Tensor Cores: 0 off, 1 int4 MMA (native on sm_80), 2 int8 MMA (native on sm_80/90/120)");
     mod.def("merge_branches", &merge_branches,
             "dedup by id and take the k nearest, one block per query");

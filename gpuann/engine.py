@@ -56,7 +56,7 @@ def ext():
             # design's own acceptance test is "the CPU local search agrees".
             # The distance loop reads D floats per distance and does D flops, so
             # it is bound by memory, not by the multiply-add: the fix is free.
-            extra_cuda_cflags=["-O3", "-lineinfo", "-fmad=false", "--expt-relaxed-constexpr"],
+            extra_cuda_cflags=["-O3", "-lineinfo", "-fmad=false", "--expt-relaxed-constexpr"] + ([f"-DNIB4_RESIDENT={os.environ['GPUANN_NIB4_RESIDENT']}"] if os.environ.get("GPUANN_NIB4_RESIDENT") else []),
             extra_cflags=["-O3"],
             verbose=False,
         )
@@ -589,7 +589,7 @@ def load_codes(data, name=None, margin=0.20, device="cuda"):
 
 @torch.no_grad()
 def rerank(state: SearchState, Xf, Qv, k=10, depth=32, metric=METRIC_IP,
-           chunk=256):
+           chunk=256, fused=True):
     """Best k of the queue, rescored against the full-precision corpus.
 
     A narrow stored vector loses recall by mis-ordering what it reaches, not by
@@ -616,6 +616,12 @@ def rerank(state: SearchState, Xf, Qv, k=10, depth=32, metric=METRIC_IP,
     """
     ids = state.ids.reshape(state.ids.shape[0], -1)
     dist = state.dist.reshape(state.dist.shape[0], -1)
+    # One launch, one block per query (csrc rerank_fused): same definition, and
+    # at a batch of 10^4 it is 20 ms of torch launches against well under one.
+    if (fused and metric == METRIC_IP and Xf.dtype == torch.float16 and depth
+            and depth <= 64 and ids.shape[1] <= 2048 and Xf.shape[1] % 256 == 0):
+        return ext().rerank_fused(ids.to(torch.int32).contiguous(), dist.float().contiguous(),
+                                  Xf.contiguous(), Qv.float().contiguous(), int(depth), int(k))[0]
     out = torch.full((ids.shape[0], k), -1, dtype=torch.int32, device=ids.device)
     for s in range(0, ids.shape[0], chunk):
         e = min(s + chunk, ids.shape[0])
