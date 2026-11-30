@@ -37,6 +37,9 @@ NCTR = 11        # expansions, distance evals, hash failures, exhausted,
                 # cache hits, cache slots claimed
 
 _EXT = None
+# Two-phase kernel choice: -1 auto (the occupancy instantiation advance2o for a
+# grid larger than 6 blocks/SM at dim <= 1024), 0 never, 1 always.
+OCC_MODE = -1
 
 
 def ext():
@@ -48,15 +51,20 @@ def ext():
         # "compile for every arch torch knows" path.
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
         src = Path(__file__).parent / "csrc" / "local_search.cu"
+        # SWANN_FLAGS: extra nvcc flags, e.g. "-DPIPE=0 -DTILE16_MIN=1000 -DFIX_CTR=0
+        # -DADV2_MINB=0" to build with a merged feature switched off; the build
+        # gets its own cache entry.
+        flags = os.environ.get("SWANN_FLAGS", "").split()
+        tag = "".join("_" + "".join(c for c in f if c.isalnum()) for f in flags)
         _EXT = load(
-            name="swann_local_search",
+            name="swann_local_search" + tag,
             sources=[str(src)],
             # -fmad=false: without it nvcc contracts q*x+acc into an FMA, whose
             # unrounded product the CPU reference cannot reproduce, and the
             # design's own acceptance test is "the CPU local search agrees".
             # The distance loop reads D floats per distance and does D flops, so
             # it is bound by memory, not by the multiply-add: the fix is free.
-            extra_cuda_cflags=["-O3", "-lineinfo", "-fmad=false", "--expt-relaxed-constexpr"],
+            extra_cuda_cflags=["-O3", "-lineinfo", "-fmad=false", "--expt-relaxed-constexpr"] + flags,
             extra_cflags=["-O3"],
             verbose=False,
         )
@@ -288,22 +296,28 @@ def advance(X, G, Qv, state: SearchState, delta_expansions: int,
     so after a few expansions most of the rectangle is blocks that will exit on
     their first test.
 
-    `codes` is an optional (codes, alpha, mu, margin) from
+    `codes` is an optional (codes, alpha, mu, margin[, cinit]) from
     `offline/build_codes.py`. Given it, an expansion estimates each neighbour's
     distance from its sign code -- 1/32 of the bytes -- and reads the full vector
     only when the estimate leaves it able to enter the queue. Measured on MS
     MARCO, 87% of the bytes an expansion moves are spent on candidates it then
     rejects, and the code keeps 100% of the ones the exact test admits. It
     changes which distances are computed, so it is off unless asked for.
+
+    The optional fifth element `cinit` (default -1 = off) gives a branch with no
+    radius yet -- its first expansion -- a provisional one: the kr-th smallest
+    of the queue's exact distances and the fresh candidates' estimates, and a
+    candidate whose estimate exceeds it * (1 + eps) + cinit is skipped (two-phase).
     """
     assert G.is_cuda and G.dtype == torch.int32 and G.is_contiguous()
     dev = state.ids.device
     empty_i = torch.empty(0, dtype=torch.int32, device=dev)
     empty_f = torch.empty(0, dtype=torch.float32, device=dev)
     if codes is None:
-        cd, al, cm, mg = empty_i, empty_f, empty_f, 0.0
+        cd, al, cm, mg, mi = empty_i, empty_f, empty_f, 0.0, -1.0
     else:
-        cd, al, cm, mg = codes
+        cd, al, cm, mg = codes[:4]
+        mi = codes[4] if len(codes) > 4 else -1.0
         assert cd.dtype == torch.int32 and al.dtype == torch.float32
     ext().advance(X, G, Qv, state.ids, state.dist, state.expanded, state.lineage,
                   state.visited, state.counters, state.metric, state.team_size,
@@ -313,7 +327,7 @@ def advance(X, G, Qv, state: SearchState, delta_expansions: int,
                   state.cache_id, state.cache_d, state.bound, int(state.exclusive),
                   int(state.stall_patience), float(state.crowd_frac),
                   active if active is not None else empty_i,
-                  cd, al, cm, float(mg), int(bool(two_phase)))
+                  cd, al, cm, float(mg), int(bool(two_phase)), float(mi), int(OCC_MODE))
     return state
 
 
