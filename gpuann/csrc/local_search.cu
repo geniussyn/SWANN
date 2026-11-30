@@ -29,6 +29,7 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <float.h>
+#include <type_traits>
 
 #define BLOCK   128
 #define MAXL    512   // L, the queue width, may not exceed this
@@ -593,6 +594,60 @@ __global__ void init_kernel(const XT* __restrict__ X,
 // the narrow path asks for 12 and the wide path keeps what the compiler chose.
 // At d >= 3072 shared memory does bind -- 6 blocks against the register
 // limit's 9 -- and the lever there is the query copy, not this.
+
+// ---------------------------------------------------------------------------
+// The 4-bit distance on the Tensor Cores.
+//
+// team_dist<nib4> spends its time unpacking: per value an OR, a subtract and an
+// FMA, which is why the 4-bit traversal reads at a third of the bandwidth fp16
+// does -- it is bound by per-candidate work, not by bytes. mma.m16n8k64.u4 takes
+// the packed nibbles as they are stored, so the unpacking disappears: B is the
+// candidates' codes straight from memory (offset-binary n in 0..15), and A is the
+// query quantised to 12 bits and split into three nibble rows plus a row of ones:
+//     q ~= lo + del * (256 r0 + 16 r1 + r2),      row 3 = 1
+//     sum_i q_i (n_i - 8) = lo * (sum n - 8 d) + del * (S - 8 sum qq),
+//     S = 256 C0 + 16 C1 + C2,  sum n = C3.
+// Twelve bits cost the same MMAs as four -- the tile has sixteen rows and we use
+// four -- and leave the query error two orders below the 4-bit code's.
+// Layout (m16n8k64 .u4, verified against an integer reference): lane (g, t) holds
+// A row g cols [8t, 8t+8) in a0 and [32+8t, 32+8t+8) in a2 (a1, a3 are rows g+8,
+// unused here); B col g rows [8t, 8t+8) in b0 and [32+8t, ..) in b1; C row g cols
+// 2t, 2t+1 in c0, c1. Lane (g, t) loads one uint4 = code words 16k+4t..16k+4t+3
+// and feeds them to two MMAs; A uses the same permutation, so every MMA pairs the
+// same dimensions on both sides. Needs d % 128 == 0.
+#define TC4_ROWS 4
+__device__ __forceinline__ void mma_u4(int* c, unsigned a0, unsigned a2, unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k64.row.col.s32.u4.u4.s32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+                 : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0), "r"(b1));
+}
+// One warp, 8 candidates k_v[base..base+8). On return lanes 0..3 hold, for the
+// candidates base+2t and base+2t+1, the four row sums in r[0..3] and r[4..7].
+__device__ __forceinline__ void tc4_tile(const unsigned char* __restrict__ X, int dim,
+                                         const unsigned* __restrict__ qrow, int qstride,
+                                         const int* k_v, int base, int n, int lane, int* r) {
+    const int g = lane >> 2, t = lane & 3;
+    const int v = (base + g < n) ? k_v[base + g] : k_v[base];
+    const uint4* b4 = reinterpret_cast<const uint4*>(X + (size_t)v * (size_t)(dim >> 1)) + t;
+    const uint4* a4 = reinterpret_cast<const uint4*>(qrow + g * qstride) + t;
+    int c[4] = {0, 0, 0, 0};
+    const int nk = dim >> 7;                      // 128 dims per uint4 round
+    for (int k = 0; k < nk; ++k) {
+        const uint4 b = __ldg(b4 + k * 4);
+        uint4 a = make_uint4(0, 0, 0, 0);
+        if (g < TC4_ROWS) a = a4[k * 4];
+        mma_u4(c, a.x, a.y, b.x, b.y);
+        mma_u4(c, a.z, a.w, b.z, b.w);
+    }
+    #pragma unroll
+    for (int row = 0; row < TC4_ROWS; ++row) {
+        const int x0 = __shfl_sync(0xffffffffu, c[0], row * 4 + t);
+        const int x1 = __shfl_sync(0xffffffffu, c[1], row * 4 + t);
+        r[row] = x0; r[4 + row] = x1;
+    }
+}
+
 template <typename XT>
 struct Resident { static const int BLOCKS = 10; };          // fp32 and fp16
 template <> struct Resident<nib4> { static const int BLOCKS = 12; };
@@ -618,7 +673,7 @@ void advance_kernel(const XT* __restrict__ X,
                                const float* __restrict__ cmu,
                                int cwords, float cmargin,
                                const int* __restrict__ deg, int Dmax,
-                               const float* __restrict__ xscale) {
+                               const float* __restrict__ xscale, int tc4) {
     // With `active`, the grid is a compacted list of the (query, branch) pairs
     // still running rather than the full J x Q rectangle. Branches finish at
     // very different times -- mean 5 expansions against a maximum of 25 -- so a
@@ -657,6 +712,23 @@ void advance_kernel(const XT* __restrict__ X,
     int*   p_slot = (int*)(c_l + nsort);
     float* p_d    = (float*)(p_slot + nsort);
     unsigned char* p_claim = (unsigned char*)(p_d + nsort);
+    // Tensor Core 4-bit path: the fresh candidates of one expansion and the
+    // query's 12-bit nibble rows, 16-byte aligned for the uint4 loads.
+    constexpr bool NIB4 = std::is_same<XT, nib4>::value;
+    const bool TC = NIB4 && tc4;
+    int* k_v = nullptr; int* k_nidx = nullptr; int* k_slot = nullptr; int* k_st = nullptr;
+    unsigned* qrow = nullptr;
+    const int qstride = (dim >> 3) + 16;            // words a row, padded off the banks
+    if (TC) {
+        size_t off = (size_t)((p_claim + nsort) - (unsigned char*)smem);
+        off = (off + 15) & ~(size_t)15;
+        k_v = (int*)(smem + off);
+        k_nidx = k_v + nsort; k_slot = k_nidx + nsort; k_st = k_slot + nsort;
+        qrow = (unsigned*)(k_st + nsort);
+    }
+    __shared__ int s_nc;
+    __shared__ float s_tlo, s_tdel, s_tred[2][BLOCK / 32];
+    __shared__ unsigned long long s_tsum;
     __shared__ int   s_slot, s_p, s_plin;
     // 256 lineage bits, because lineage is a uint8 and V may be up to 256. This
     // was one 32-bit word, which silently shifted out of range for V > 32 -- the
@@ -687,6 +759,46 @@ void advance_kernel(const XT* __restrict__ X,
     float* cdd = (Hc > 0) ? cache_d  + (size_t)q * Hc : nullptr;
 
     for (int t = tid; t < dim; t += BLOCK) qstore(&sq[t], Qv[(size_t)q * dim + t]);
+    if (TC) {
+        // q ~= lo + del * qq, qq in 0..4095, stored as three nibble rows (high,
+        // mid, low) plus a row of ones; word w holds dimensions 8w..8w+7, low
+        // nibble first, exactly as the corpus codes are packed.
+        const int wid = tid >> 5, l32 = tid & 31;
+        float lo = FLT_MAX, hi = -FLT_MAX;
+        for (int t = tid; t < dim; t += BLOCK) {
+            const float x = Qv[(size_t)q * dim + t]; lo = fminf(lo, x); hi = fmaxf(hi, x);
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            lo = fminf(lo, __shfl_xor_sync(0xffffffffu, lo, o));
+            hi = fmaxf(hi, __shfl_xor_sync(0xffffffffu, hi, o));
+        }
+        if (l32 == 0) { s_tred[0][wid] = lo; s_tred[1][wid] = hi; }
+        if (tid == 0) s_tsum = 0ull;
+        __syncthreads();
+        if (tid == 0) {
+            for (int w = 1; w < BLOCK / 32; ++w) { lo = fminf(lo, s_tred[0][w]); hi = fmaxf(hi, s_tred[1][w]); }
+            s_tlo = lo; s_tdel = (hi > lo) ? (hi - lo) / 4095.f : 1.f;
+        }
+        __syncthreads();
+        const float qlo = s_tlo, qinv = 1.f / s_tdel;
+        unsigned long long part = 0ull;
+        for (int w = tid; w < (dim >> 3); w += BLOCK) {
+            unsigned r0 = 0u, r1 = 0u, r2 = 0u;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float x = Qv[(size_t)q * dim + w * 8 + i];
+                const int qq = min(4095, max(0, __float2int_rn((x - qlo) * qinv)));
+                part += (unsigned)qq;
+                r0 |= (unsigned)(qq >> 8) << (4 * i);
+                r1 |= (unsigned)((qq >> 4) & 15) << (4 * i);
+                r2 |= (unsigned)(qq & 15) << (4 * i);
+            }
+            qrow[0 * qstride + w] = r0; qrow[1 * qstride + w] = r1;
+            qrow[2 * qstride + w] = r2; qrow[3 * qstride + w] = 0x11111111u;
+        }
+        atomicAdd(&s_tsum, part);
+        __syncthreads();
+    }
     // <q, mu> and sum(q) are the same for every candidate of this query, so the
     // estimator needs them once rather than per neighbour.
     __shared__ float s_qmu, s_qsum, s_rad;
@@ -817,6 +929,66 @@ void advance_kernel(const XT* __restrict__ X,
             __syncthreads();
         }
 
+        if (TC) {
+        // ---- Tensor Core 4-bit expansion: decide every neighbour at once, one
+        // thread each, then score the fresh ones eight to a warp. Same decisions
+        // as the team loop below, in the same order per neighbour.
+        if (tid == 0) s_nc = 0;
+        __syncthreads();
+        for (int i = tid; i < dp; i += BLOCK) {
+            const int v = G[(size_t)p * D + i];
+            if (v < 0) continue;
+            atomicAdd(&s_nbr, 1);
+            int isnew = 1;
+            if (H > 1) isnew = hash_insert(vis, H, v, &ctr[2]);
+            if (!isnew) { atomicAdd(&s_cov, 1); continue; }
+            int slot = -1, state = CACHE_MINE;
+            float d = FLT_MAX;
+            if (Hc > 0) { slot = p_slot[i]; d = p_d[i]; state = (int)p_claim[i]; }
+            const bool others = (slot >= 0) && (state != CACHE_MINE);
+            if (exclusive && others) {
+                atomicAdd(&ctr[4], 1); atomicAdd(&s_cov, 1);
+            } else if (d == FLT_MAX) {
+                const int k = atomicAdd(&s_nc, 1);
+                k_v[k] = v; k_nidx[k] = i; k_slot[k] = slot; k_st[k] = state;
+            } else {
+                atomicAdd(&ctr[4], 1);
+                c_id[i] = v; c_d[i] = d; c_l[i] = plin;
+            }
+        }
+        __syncthreads();
+        {
+            const int nc = s_nc, wid = tid >> 5, l32 = tid & 31;
+            const float qlo = s_tlo, qdel = s_tdel;
+            const long long qsum8 = 8ll * (long long)s_tsum;
+            for (int base = wid * 8; base < nc; base += (BLOCK / 32) * 8) {
+                int r[8];
+                tc4_tile(reinterpret_cast<const unsigned char*>(X), dim, qrow, qstride,
+                         k_v, base, nc, l32, r);
+                if (l32 < 4) {
+                    #pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const int idx = base + 2 * l32 + h;
+                        if (idx >= nc) continue;
+                        const int* rr = r + 4 * h;
+                        const long long S = 256ll * rr[0] + 16ll * rr[1] + (long long)rr[2];
+                        const long long sn = (long long)rr[3] - 8ll * dim;
+                        const float acc = qlo * (float)sn + qdel * (float)(S - qsum8);
+                        const int v = k_v[idx];
+                        const float d = 1.f - (xscale ? xscale[v] : 1.f) * acc;
+                        const int slot = k_slot[idx];
+                        if (slot >= 0 && k_st[idx] == CACHE_MINE) {
+                            cache_publish(cid, cdd, slot, v, cache_epoch, d);
+                            atomicAdd(&ctr[5], 1);
+                        }
+                        atomicAdd(&ctr[1], 1);
+                        const int ni = k_nidx[idx];
+                        c_id[ni] = v; c_d[ni] = d; c_l[ni] = plin;
+                    }
+                }
+            }
+        }
+        } else
         // Expand p. Candidate i keeps the fixed slot i of G[p], so which lane did
         // the work never changes the result, and it inherits p's lineage.
         for (int base = 0; base < dp; base += nteams) {
@@ -1018,6 +1190,12 @@ static inline size_t shmem_init(int dim, int V, size_t qb) {
     int nsort = 2; while (nsort < V && nsort < MAXD) nsort <<= 1;
     return (size_t)dim * qb + (size_t)nsort * (4 + 4 + 1);
 }
+static int g_tc4 = 0;                  // Tensor Core 4-bit expansion, set from Python
+static void set_tc4(int64_t on) { g_tc4 = (int)on; }
+static inline size_t shmem_tc4(int dim, int Dmax) {
+    int nsort = 2; while (nsort < Dmax && nsort < MAXD) nsort <<= 1;
+    return 16 + (size_t)nsort * 4 * 4 + (size_t)TC4_ROWS * ((dim >> 3) + 16) * 4;
+}
 static inline size_t shmem_advance(int dim, int Dmax, int L, size_t qb) {
     int nsort = 2; while (nsort < Dmax && nsort < MAXD) nsort <<= 1;
     return (size_t)dim * qb
@@ -1190,7 +1368,13 @@ void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
                     "cache: contiguous int32 / float32");
         TORCH_CHECK((Hc & (Hc - 1)) == 0, "cache size must be a power of two");
     }
-    const size_t shm = shmem_advance(dim, Dmax, L, qbytes(X));
+    const bool tc4 = g_tc4 && xbits == 4 && X.scalar_type() == torch::kUInt8;
+    if (tc4) {
+        TORCH_CHECK(dim % 128 == 0, "the Tensor Core 4-bit path needs d % 128 == 0");
+        TORCH_CHECK(metric == METRIC_IP, "the Tensor Core 4-bit path is inner product only");
+        TORCH_CHECK(codes.numel() == 0, "the Tensor Core 4-bit path does not take a sign-code filter");
+    }
+    const size_t shm = shmem_advance(dim, Dmax, L, qbytes(X)) + (tc4 ? shmem_tc4(dim, Dmax) : 0);
     TORCH_CHECK(shm <= 48u * 1024u, "advance needs ", shm, " B of shared memory; the "
                 "per-block default is 48 KB. Lower L or the dimension.");
     const int nact = (int)active.numel();
@@ -1229,7 +1413,7 @@ void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
                   ncode ? cmu.data_ptr<float>() : nullptr,
                   ncode, (float)code_margin,
                   deg.numel() ? deg.data_ptr<int>() : nullptr, Dmax,
-                  xscale.numel() ? xscale.data_ptr<float>() : nullptr);
+                  xscale.numel() ? xscale.data_ptr<float>() : nullptr, (int)tc4);
     C10_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1395,6 +1579,7 @@ static std::vector<int64_t> occupancy(int64_t dim, int64_t Dmax, int64_t L,
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     mod.def("init_states", &init_states, "initialise per-branch search states");
     mod.def("advance",     &advance,     "advance each branch by delta expansions");
+    mod.def("set_tc4",     &set_tc4,     "route 4-bit expansion through the Tensor Core path");
     mod.def("merge_branches", &merge_branches,
             "dedup by id and take the k nearest, one block per query");
     mod.def("occupancy", &occupancy,
