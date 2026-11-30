@@ -109,6 +109,18 @@ Caveats:
 - **Batch 100 is not reported.** Another process ran on the GPU outside our measurement lock (logged), and batch-100 timings moved by 2.4x with it. In isolation the 4-bit int8-TC pipeline runs about 1.25 ms per batch of 100 at V=8, ε=0.1 (about 80k QPS).
 - **The CAGRA numbers came from an earlier, quiet run.** Interference during the SWANN runs could only lower the SWANN-to-CAGRA ratios, not raise them.
 
+
+**At d = 4096 the gain is larger** (Qwen3-Embedding-8B, DBpedia 200k docs, 400 queries, batch 400, graph degree 96, A100; the modes were interleaved in one process, so the ratios hold even though another GPU process was running):
+
+| recall@10 | 4-bit (CUDA cores) | 4-bit + int4 TC | 4-bit + int8 TC | int8 TC vs CUDA cores |
+|---|---:|---:|---:|---:|
+| 0.95 | 65k | 224k | 209k | 3.20x |
+| 0.99 | 65k | 193k | 179k | 2.75x |
+| 0.995 | 55k | 171k | 140k | 2.52x |
+| 0.998 | 37k | 108k | 101k | 2.73x |
+
+The decode work per candidate grows with d, so removing it pays more at the paper's 3072/4096-d corpora than at 1024. Correctness at d = 4096 was checked the same way as at d = 1024: the integer formula matches on 38k entries (max err 2.9e-5), and recall after the rescore is 0.9983 in all three modes.
+
 ## 3. Variant B: fp16 traversal with a Tensor Core prefilter (supporting result)
 
 Code: `swann` main-line kernel, branch `tc-two-phase` (on top of `main`): `warp_code_tile`, `advance2_kernel`, `team_dist_ahead`. Not yet ported to `gpuann`.
