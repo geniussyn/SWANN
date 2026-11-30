@@ -32,13 +32,16 @@
 #define BLOCK   128
 #define MAXL    512   // L, the queue width, may not exceed this
 #define MAXD    128   // D, the graph out-degree, may not exceed this (== BLOCK)
-#define NCTR   10     // [0] expansions, [1] distance evals, [2] hash failures,
+#define NCTR   11     // [0] expansions, [1] distance evals, [2] hash failures,
                       // [3] exhausted, [4] cache hits, [5] cache slots claimed,
                       // [6] stopped because the k-th best stopped moving,
                       // [7] lineages retired for expanding into covered ground,
                       // [8] candidates that beat the queue's worst (effective
                       //     fan-out: how much of an adjacency list can matter),
-                      // [9] expansions those were counted over
+                      // [9] expansions those were counted over,
+                      // [10] candidates the code estimate skipped (this shared
+                      //     [3] with the exhausted flag, which overwrote it)
+#define QPLANES 8     // bits of the quantised query in the two-phase estimator
 #define CPROBE  32    // bounded probe into the shared cache; a miss just recomputes
 
 // H == 1 means the per-branch visited table is switched off. In exclusive mode
@@ -202,6 +205,54 @@ __device__ __forceinline__ float team_dist(const float* __restrict__ q,
     return (metric == METRIC_IP) ? (1.f - acc) : acc;   // meaningful in lane 0
 }
 
+// team_dist with its loads issued ahead: U 16-byte loads per lane are in flight
+// before the first multiply, rather than one load, a dependent convert-and-add,
+// and the next load. A lane of one team otherwise waits a full memory latency per
+// 16 bytes, and at batch one -- a few dozen blocks on the device -- that latency,
+// not bandwidth, is what an expansion costs. The arithmetic and its order are
+// exactly team_dist's, so the result is bit-identical to it.
+template <int TEAM, typename XT, int U = 8>
+__device__ __forceinline__ float team_dist_ahead(const float* __restrict__ q,
+                                                 const XT* __restrict__ x,
+                                                 int dim, int metric, int lane, unsigned tmask) {
+    constexpr int V = Vec<XT>::N;
+    float acc = 0.f;
+    for (int b0 = lane * V; b0 < dim; b0 += TEAM * V * U) {
+        uint4 raw[U];
+        #pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const int b = b0 + u * TEAM * V;
+            raw[u] = (b < dim) ? __ldg(reinterpret_cast<const uint4*>(x + b)) : make_uint4(0, 0, 0, 0);
+        }
+        #pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const int b = b0 + u * TEAM * V;
+            if (b >= dim) break;
+            float buf[V];
+            if constexpr (V == 8) {
+                const __half2* h = reinterpret_cast<const __half2*>(&raw[u]);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 f = __half22float2(h[i]);
+                    buf[2 * i] = f.x; buf[2 * i + 1] = f.y;
+                }
+            } else {
+                const float4 f = *reinterpret_cast<const float4*>(&raw[u]);
+                buf[0] = f.x; buf[1] = f.y; buf[2] = f.z; buf[3] = f.w;
+            }
+            #pragma unroll
+            for (int i = 0; i < V; ++i) {
+                if (b + i >= dim) break;
+                if (metric == METRIC_IP) acc += q[b + i] * buf[i];
+                else { const float df = q[b + i] - buf[i]; acc += df * df; }
+            }
+        }
+    }
+    for (int off = TEAM / 2; off > 0; off >>= 1)
+        acc += __shfl_down_sync(tmask, acc, off, TEAM);
+    return (metric == METRIC_IP) ? (1.f - acc) : acc;   // meaningful in lane 0
+}
+
 // An expansion reads one full vector per neighbour and keeps 12.5 of 96: 87% of
 // the bytes it moves are spent deciding against a candidate. The decision needs
 // far less than the vector. A sign code -- one bit per dimension, taken around
@@ -240,6 +291,64 @@ __device__ __forceinline__ float team_code_ip(const float* __restrict__ q,
         acc += __shfl_down_sync(tmask, acc, off, TEAM);
     // meaningful in lane 0
     return 1.f - (alpha * (2.f * acc - qsum) + qmu);
+}
+
+// ---------------------------------------------------------------------------
+// Two-phase estimator on the Tensor Cores.
+//
+// A graph expansion is a GEMV -- one query against a gathered set of neighbours
+// -- so it has no M dimension for an MMA. The query's bit-planes supply one: with
+// q quantised to 8 bits, q ~= lo + del * sum_j 2^j p_j for bit-planes p_j, and
+//     sum over the set bits of b of q = lo * popc(b) + del * sum_j 2^j popc(p_j & b)
+// is an (8 planes x d bits) x (d bits x 8 candidates) binary product: exactly one
+// mma.m8n8k128.b1.and.popc tile per 128 dimensions. An 8-bit query costs the same
+// number of MMAs as a 4-bit one (the tile has 8 rows either way) and its rounding
+// is 0.7% of the estimate's spread, against 11% at 4 bits.
+//
+// Layout: lane (g, t) feeds B column g (candidate g) with one uint4 of code words
+// k*16 + t*4 + {0..3}, one word per MMA step; the A fragment of row g at that step
+// must then be plane g at the same word, which is again one uint4 in a row-major
+// [plane][word] buffer. Rows are padded by 16 words so the eight rows of a quarter
+// warp land on distinct banks. Requires cwords % 16 == 0, i.e. d % 512 == 0.
+__device__ __forceinline__ void mma_b1(int& c0, int& c1, unsigned a, unsigned b) {
+    asm volatile("mma.sync.aligned.m8n8k128.row.col.s32.b1.b1.s32.and.popc "
+                 "{%0,%1}, {%2}, {%3}, {%0,%1};\n"
+                 : "+r"(c0), "+r"(c1) : "r"(a), "r"(b));
+}
+
+// One warp scores the 8 candidates k_v[base .. base+8) (padded with k_v[base]).
+// Writes S = sum_j 2^j popc(p_j & b) and popc(b) per candidate.
+__device__ __forceinline__ void warp_code_tile(const unsigned* __restrict__ planes, int pstride,
+                                               const int* __restrict__ codes, int cwords,
+                                               const int* k_v, int base, int n,
+                                               int* k_S, int* k_pc, int lane) {
+    const int g = lane >> 2, t = lane & 3;
+    const int v = (base + g < n) ? k_v[base + g] : k_v[base];
+    const uint4* c4 = reinterpret_cast<const uint4*>(codes + (size_t)v * cwords) + t;
+    const uint4* a4 = reinterpret_cast<const uint4*>(planes + g * pstride) + t;
+    int c0 = 0, c1 = 0, pc = 0;
+    const int nk = cwords >> 4;
+    for (int k = 0; k < nk; ++k) {
+        const uint4 b = __ldg(c4 + k * 4);
+        const uint4 a = a4[k * 4];
+        mma_b1(c0, c1, a.x, b.x); mma_b1(c0, c1, a.y, b.y);
+        mma_b1(c0, c1, a.z, b.z); mma_b1(c0, c1, a.w, b.w);
+        pc += __popc(b.x) + __popc(b.y) + __popc(b.z) + __popc(b.w);
+    }
+    pc += __shfl_xor_sync(0xffffffffu, pc, 1);          // popc of candidate g's code
+    pc += __shfl_xor_sync(0xffffffffu, pc, 2);
+    // C row g = plane g; weight 2^g and sum the rows (lanes 4 apart share a column pair)
+    int s0 = c0 << g, s1 = c1 << g;
+    s0 += __shfl_xor_sync(0xffffffffu, s0, 4);  s1 += __shfl_xor_sync(0xffffffffu, s1, 4);
+    s0 += __shfl_xor_sync(0xffffffffu, s0, 8);  s1 += __shfl_xor_sync(0xffffffffu, s1, 8);
+    s0 += __shfl_xor_sync(0xffffffffu, s0, 16); s1 += __shfl_xor_sync(0xffffffffu, s1, 16);
+    const int pa = __shfl_sync(0xffffffffu, pc, (2 * t) * 4);
+    const int pb = __shfl_sync(0xffffffffu, pc, (2 * t + 1) * 4);
+    if (g == 0) {
+        const int i0 = base + 2 * t, i1 = i0 + 1;
+        if (i0 < n) { k_S[i0] = s0; k_pc[i0] = pa; }
+        if (i1 < n) { k_S[i1] = s1; k_pc[i1] = pb; }
+    }
 }
 
 // Sort the first `n` candidate slots by (distance, id); never-filled slots carry
@@ -350,22 +459,27 @@ __global__ void init_kernel(const XT* __restrict__ X,
     }
 }
 
-template <int TEAM, typename XT>
-__global__ void advance_kernel(const XT* __restrict__ X,
-                               const int*   __restrict__ G,
-                               const float* __restrict__ Qv,
-                               int* ids, float* dist, unsigned char* expd,
-                               unsigned char* lin, int* visited, int* counters,
-                               int dim, int D, int J, int L, int H,
-                               int metric, int delta, int max_expansions,
-                               int policy, int V, float stop_eps, int kstop,
-                               int* cache_id, float* cache_d, int Hc, float* bound,
-                               int exclusive, int stall_patience,
-                               float crowd_frac, const int* active,
-                               const int* __restrict__ codes,
-                               const float* __restrict__ alpha,
-                               const float* __restrict__ cmu,
-                               int cwords, float cmargin) {
+#define ADVANCE_PARAMS                                                              \
+    const XT* __restrict__ X, const int* __restrict__ G, const float* __restrict__ Qv, \
+    int* ids, float* dist, unsigned char* expd, unsigned char* lin, int* visited,     \
+    int* counters, int dim, int D, int J, int L, int H, int metric, int delta,        \
+    int max_expansions, int policy, int V, float stop_eps, int kstop,                 \
+    int* cache_id, float* cache_d, int Hc, float* bound, int exclusive,              \
+    int stall_patience, float crowd_frac, const int* active,                          \
+    const int* __restrict__ codes, const float* __restrict__ alpha,                   \
+    const float* __restrict__ cmu, int cwords, float cmargin
+#define ADVANCE_ARGS                                                                \
+    X, G, Qv, ids, dist, expd, lin, visited, counters, dim, D, J, L, H, metric,      \
+    delta, max_expansions, policy, V, stop_eps, kstop, cache_id, cache_d, Hc, bound, \
+    exclusive, stall_patience, crowd_frac, active, codes, alpha, cmu, cwords, cmargin
+
+// TP selects the two-phase expansion: probe every neighbour at once (one thread
+// each), estimate the fresh ones on the Tensor Cores, and give the exact distance
+// only to the survivors, packed densely onto the teams. The one-phase loop hands
+// neighbour slot i to team i % nteams whatever happens to it, so a round lasts as
+// long as its slowest team and every skip is an idle team rather than saved time.
+template <int TEAM, typename XT, bool TP>
+__device__ __forceinline__ void advance_body(ADVANCE_PARAMS) {
     // With `active`, the grid is a compacted list of the (query, branch) pairs
     // still running rather than the full J x Q rectangle. Branches finish at
     // very different times -- mean 5 expansions against a maximum of 25 -- so a
@@ -395,6 +509,23 @@ __global__ void advance_kernel(const XT* __restrict__ X,
     unsigned char* n_e = s_l + L;
     unsigned char* n_l = n_e + L;
     unsigned char* c_l = n_l + L;
+    // Two-phase scratch, 16-byte aligned for the uint4 plane loads: the fresh
+    // candidates of one expansion (node, neighbour slot, cache slot, claimed,
+    // estimate parts) and the query's bit-planes.
+    int* k_v = nullptr; int* k_nidx = nullptr; int* k_slot = nullptr; int* k_clm = nullptr;
+    int* k_S = nullptr; int* k_pc = nullptr; unsigned* planes = nullptr;
+    const int pstride = cwords + 16;
+    if (TP) {
+        size_t off = (size_t)((c_l + nsort) - (unsigned char*)smem);
+        off = (off + 15) & ~(size_t)15;
+        k_v = (int*)(smem + off);
+        k_nidx = k_v + nsort; k_slot = k_nidx + nsort; k_clm = k_slot + nsort;
+        k_S = k_clm + nsort; k_pc = k_S + nsort;
+        planes = (unsigned*)(k_pc + nsort);        // 6 * nsort ints: still 16-aligned
+    }
+    __shared__ int s_nc, s_ns;
+    __shared__ float s_qlo, s_qdel;
+    __shared__ float s_red[2][BLOCK / 32];
     __shared__ int   s_slot, s_p, s_plin;
     // 256 lineage bits, because lineage is a uint8 and V may be up to 256. This
     // was one 32-bit word, which silently shifted out of range for V > 32 -- the
@@ -439,6 +570,37 @@ __global__ void advance_kernel(const XT* __restrict__ X,
         atomicAdd(&s_qmu, a); atomicAdd(&s_qsum, b);
     }
     __syncthreads();                       // s_qmu / s_qsum are read below
+    if (TP && codes) {
+        // Quantise q to QPLANES bits over its own range and store the planes,
+        // once per launch. Bit b of word w is dimension 32 w + b, as in the codes.
+        const int wid = tid >> 5, l32 = tid & 31;
+        float lo = FLT_MAX, hi = -FLT_MAX;
+        for (int t = tid; t < dim; t += BLOCK) { lo = fminf(lo, sq[t]); hi = fmaxf(hi, sq[t]); }
+        for (int off = 16; off > 0; off >>= 1) {
+            lo = fminf(lo, __shfl_xor_sync(0xffffffffu, lo, off));
+            hi = fmaxf(hi, __shfl_xor_sync(0xffffffffu, hi, off));
+        }
+        if (l32 == 0) { s_red[0][wid] = lo; s_red[1][wid] = hi; }
+        __syncthreads();
+        if (tid == 0) {
+            for (int w = 1; w < BLOCK / 32; ++w) { lo = fminf(lo, s_red[0][w]); hi = fmaxf(hi, s_red[1][w]); }
+            const float del = (hi > lo) ? (hi - lo) / (float)((1 << QPLANES) - 1) : 1.f;
+            s_qlo = lo; s_qdel = del;
+        }
+        __syncthreads();
+        const float qlo = s_qlo, qinv = 1.f / s_qdel;
+        for (int w = wid; w < cwords; w += BLOCK / 32) {
+            const int i = w * 32 + l32;
+            int qq = 0;
+            if (i < dim) qq = min((1 << QPLANES) - 1, max(0, __float2int_rn((sq[i] - qlo) * qinv)));
+            #pragma unroll
+            for (int j = 0; j < QPLANES; ++j) {
+                const unsigned bits = __ballot_sync(0xffffffffu, (qq >> j) & 1);
+                if (l32 == 0) planes[j * pstride + w] = bits;
+            }
+        }
+        __syncthreads();
+    }
     for (int i = tid; i < L; i += BLOCK) {
         s_id[i] = qid[i]; s_d[i] = qd[i]; s_e[i] = qe[i]; s_l[i] = ql[i];
     }
@@ -524,6 +686,86 @@ __global__ void advance_kernel(const XT* __restrict__ X,
         if (tid == 0) { s_nbr = 0; s_cov = 0; }
         __syncthreads();
 
+        if constexpr (TP) {
+        // ---- phase 1: probe every neighbour at once, one thread each ----------
+        // Same decisions as the one-phase loop, in the same order per neighbour:
+        // visited table, then the shared cache, then (for the fresh ones) the
+        // code, then the vector. Candidate i still lands in slot i of c_*.
+        if (tid == 0) { s_nc = 0; s_ns = 0; }
+        __syncthreads();
+        if (tid < D) {
+            const int v = G[(size_t)p * D + tid];
+            if (v >= 0) {
+                atomicAdd(&s_nbr, 1);
+                int isnew = 1;
+                if (H > 1) isnew = hash_insert(vis, H, v, &ctr[2]);
+                if (!isnew) {
+                    atomicAdd(&s_cov, 1);
+                } else {
+                    int slot = -1, claimed = 0;
+                    float d = FLT_MAX;
+                    if (Hc > 0) {
+                        slot = cache_slot(cid, Hc, v, &claimed);
+                        d = (slot >= 0 && !claimed) ? ((volatile float*)cdd)[slot] : FLT_MAX;
+                    }
+                    if (exclusive && slot >= 0 && !claimed && d != FLT_MAX) {
+                        atomicAdd(&ctr[4], 1);            // another branch's node
+                        atomicAdd(&s_cov, 1);
+                    } else if (d == FLT_MAX) {            // needs scoring
+                        const int k = atomicAdd(&s_nc, 1);
+                        k_v[k] = v; k_nidx[k] = tid; k_slot[k] = slot; k_clm[k] = claimed;
+                    } else {                              // cached by someone else
+                        atomicAdd(&ctr[4], 1);
+                        c_id[tid] = v; c_d[tid] = d; c_l[tid] = plin;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        const int nc = s_nc;
+        // ---- phase 2: Tensor Core estimate of the fresh candidates -------------
+        if (codes && s_rad != FLT_MAX && nc > 0) {
+            const int wid = tid >> 5, l32 = tid & 31;
+            for (int base = wid * 8; base < nc; base += BLOCK / 32 * 8)
+                warp_code_tile(planes, pstride, codes, cwords, k_v, base, nc, k_S, k_pc, l32);
+            __syncthreads();
+            bool survive = false;
+            if (tid < nc) {
+                const int v = k_v[tid];
+                const float sset = s_qlo * (float)k_pc[tid] + s_qdel * (float)k_S[tid];
+                const float est = 1.f - (alpha[v] * (2.f * sset - s_qsum) + s_qmu);
+                if (est > s_rad + cmargin) {
+                    // never read the vector; enters the candidate list unscored,
+                    // exactly as the one-phase skip does
+                    atomicAdd(&ctr[10], 1);
+                    c_id[k_nidx[tid]] = v; c_d[k_nidx[tid]] = FLT_MAX; c_l[k_nidx[tid]] = plin;
+                } else {
+                    survive = true;
+                }
+            }
+            __syncthreads();                               // k_S is read above, reused below
+            if (survive) k_S[atomicAdd(&s_ns, 1)] = tid;   // survivor -> fresh index
+        } else if (tid == 0) {
+            s_ns = nc;
+        }
+        __syncthreads();
+        const bool estimated = (codes && s_rad != FLT_MAX && nc > 0);
+        const int ns = s_ns;
+        // ---- phase 3: exact distances, survivors packed onto the teams --------
+        for (int r = team; r < ns; r += nteams) {
+            const int k = estimated ? k_S[r] : r;
+            const int v = k_v[k], nidx = k_nidx[k], slot = k_slot[k], claimed = k_clm[k];
+            const float d = team_dist_ahead<TEAM, XT>(sq, X + (size_t)v * dim, dim, metric, lane, tmask);
+            if (lane == 0) {
+                if (slot >= 0) { ((volatile float*)cdd)[slot] = d; atomicAdd(&ctr[5], 1); }
+                atomicAdd(&ctr[1], 1);
+                const bool taken = exclusive && slot >= 0 && !claimed;
+                if (taken) atomicAdd(&s_cov, 1);
+                else { c_id[nidx] = v; c_d[nidx] = d; c_l[nidx] = plin; }
+            }
+        }
+        __syncthreads();
+        } else {
         // Expand p. Candidate i keeps the fixed slot i of G[p], so which lane did
         // the work never changes the result, and it inherits p's lineage.
         for (int base = 0; base < D; base += nteams) {
@@ -568,7 +810,7 @@ __global__ void advance_kernel(const XT* __restrict__ X,
                                     s_qmu, s_qsum, dim, cwords, lane, tmask);
                                 est = __shfl_sync(tmask, est, 0, TEAM);
                                 skip = (s_rad != FLT_MAX) && (est > s_rad + cmargin);
-                                if (skip && lane == 0) atomicAdd(&ctr[3], 1);
+                                if (skip && lane == 0) atomicAdd(&ctr[10], 1);
                             }
                             if (!skip) {
                                 d = team_dist<TEAM, XT>(sq, X + (size_t)v * dim,
@@ -594,6 +836,7 @@ __global__ void advance_kernel(const XT* __restrict__ X,
             }
             __syncthreads();
         }
+        }   // one-phase
 
         // Sort only what can still reach the queue. The builder paid for D
         // neighbours, but a candidate no better than the queue's worst cannot
@@ -687,6 +930,11 @@ __global__ void advance_kernel(const XT* __restrict__ X,
     }
 }
 
+template <int TEAM, typename XT>
+__global__ void advance_kernel(ADVANCE_PARAMS) { advance_body<TEAM, XT, false>(ADVANCE_ARGS); }
+template <int TEAM, typename XT>
+__global__ void advance2_kernel(ADVANCE_PARAMS) { advance_body<TEAM, XT, true>(ADVANCE_ARGS); }
+
 // Shared memory a block needs: the query vector, plus the queue and candidate
 // buffers at their actual widths. Must match the carve-up in the kernels.
 static inline size_t shmem_init(int dim, int V) {
@@ -698,6 +946,12 @@ static inline size_t shmem_advance(int dim, int D, int L) {
     return (size_t)dim * sizeof(float)
          + (size_t)L * (4 + 4 + 1 + 1 + 4 + 4 + 1 + 1)   // s_* and n_*
          + (size_t)nsort * (4 + 4 + 1);                  // c_*
+}
+static inline size_t shmem_advance2(int dim, int D, int L, int cwords) {
+    int nsort = 2; while (nsort < D && nsort < MAXD) nsort <<= 1;
+    return shmem_advance(dim, D, L) + 16                 // alignment
+         + (size_t)nsort * 6 * 4                         // k_*
+         + (size_t)QPLANES * (cwords + 16) * 4;          // query bit-planes
 }
 
 #define DISPATCH_T(T, TEAMVAR, KERNEL, GRID, SHMEM, STREAM, XPTR, ...)                 \
@@ -783,7 +1037,7 @@ void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
              torch::Tensor cache_id, torch::Tensor cache_d, torch::Tensor bound,
              int64_t exclusive, int64_t stall_patience, double crowd_frac,
              torch::Tensor active, torch::Tensor codes, torch::Tensor alpha,
-             torch::Tensor cmu, double code_margin) {
+             torch::Tensor cmu, double code_margin, int64_t two_phase) {
     check_common(X, Qv, ids, dist, expd, visited, counters);
     TORCH_CHECK(lin.scalar_type() == torch::kUInt8 && lin.is_contiguous(), "lineage: contiguous uint8");
     TORCH_CHECK(G.is_cuda() && G.scalar_type() == torch::kInt32 && G.is_contiguous(), "G: contiguous cuda int32");
@@ -800,9 +1054,11 @@ void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
                     "cache: contiguous int32 / float32");
         TORCH_CHECK((Hc & (Hc - 1)) == 0, "cache size must be a power of two");
     }
-    const size_t shm = shmem_advance(dim, D, L);
+    const int cw_for_shm = codes.numel() ? (int)codes.size(1) : 0;
+    const size_t shm = two_phase ? shmem_advance2(dim, D, L, cw_for_shm) : shmem_advance(dim, D, L);
     TORCH_CHECK(shm <= 48u * 1024u, "advance needs ", shm, " B of shared memory; the "
                 "per-block default is 48 KB. Lower L or the dimension.");
+    TORCH_CHECK(!two_phase || D <= BLOCK, "two-phase probes one neighbour per thread");
     const int nact = (int)active.numel();
     if (nact) {
         TORCH_CHECK(active.scalar_type() == torch::kInt32 && active.is_contiguous(),
@@ -819,24 +1075,44 @@ void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
                     "codes, alpha and mu must agree with the corpus");
         ncode = (int)codes.size(1);
         TORCH_CHECK(ncode * 32 >= dim, "code words do not cover the dimension");
+        TORCH_CHECK(!two_phase || ncode % 16 == 0,
+                    "the Tensor Core estimator needs code words in multiples of 16 (d % 512 == 0)");
     }
     dim3 grid = nact ? dim3(nact, 1) : dim3(J, ids.size(0));
     auto stream = at::cuda::getCurrentCUDAStream();
-    DISPATCH_TEAM(team_size, advance_kernel, grid, shm, stream,
-                  X, G.data_ptr<int>(), Qv.data_ptr<float>(),
-                  ids.data_ptr<int>(), dist.data_ptr<float>(), expd.data_ptr<unsigned char>(),
-                  lin.data_ptr<unsigned char>(), visited.data_ptr<int>(), counters.data_ptr<int>(),
-                  dim, D, J, L, H, (int)metric, (int)delta, (int)max_expansions,
-                  (int)policy, (int)V_in, (float)stop_eps, (int)kstop,
-                  Hc ? cache_id.data_ptr<int>() : nullptr,
-                  Hc ? cache_d.data_ptr<float>() : nullptr, Hc,
-                  bound.numel() ? bound.data_ptr<float>() : nullptr, (int)exclusive,
-                  (int)stall_patience, (float)crowd_frac,
-                  nact ? active.data_ptr<int>() : nullptr,
-                  ncode ? codes.data_ptr<int>() : nullptr,
-                  ncode ? alpha.data_ptr<float>() : nullptr,
-                  ncode ? cmu.data_ptr<float>() : nullptr,
-                  ncode, (float)code_margin);
+    if (two_phase) {
+        DISPATCH_TEAM(team_size, advance2_kernel, grid, shm, stream,
+                      X, G.data_ptr<int>(), Qv.data_ptr<float>(),
+                      ids.data_ptr<int>(), dist.data_ptr<float>(), expd.data_ptr<unsigned char>(),
+                      lin.data_ptr<unsigned char>(), visited.data_ptr<int>(), counters.data_ptr<int>(),
+                      dim, D, J, L, H, (int)metric, (int)delta, (int)max_expansions,
+                      (int)policy, (int)V_in, (float)stop_eps, (int)kstop,
+                      Hc ? cache_id.data_ptr<int>() : nullptr,
+                      Hc ? cache_d.data_ptr<float>() : nullptr, Hc,
+                      bound.numel() ? bound.data_ptr<float>() : nullptr, (int)exclusive,
+                      (int)stall_patience, (float)crowd_frac,
+                      nact ? active.data_ptr<int>() : nullptr,
+                      ncode ? codes.data_ptr<int>() : nullptr,
+                      ncode ? alpha.data_ptr<float>() : nullptr,
+                      ncode ? cmu.data_ptr<float>() : nullptr,
+                      ncode, (float)code_margin);
+    } else {
+        DISPATCH_TEAM(team_size, advance_kernel, grid, shm, stream,
+                      X, G.data_ptr<int>(), Qv.data_ptr<float>(),
+                      ids.data_ptr<int>(), dist.data_ptr<float>(), expd.data_ptr<unsigned char>(),
+                      lin.data_ptr<unsigned char>(), visited.data_ptr<int>(), counters.data_ptr<int>(),
+                      dim, D, J, L, H, (int)metric, (int)delta, (int)max_expansions,
+                      (int)policy, (int)V_in, (float)stop_eps, (int)kstop,
+                      Hc ? cache_id.data_ptr<int>() : nullptr,
+                      Hc ? cache_d.data_ptr<float>() : nullptr, Hc,
+                      bound.numel() ? bound.data_ptr<float>() : nullptr, (int)exclusive,
+                      (int)stall_patience, (float)crowd_frac,
+                      nact ? active.data_ptr<int>() : nullptr,
+                      ncode ? codes.data_ptr<int>() : nullptr,
+                      ncode ? alpha.data_ptr<float>() : nullptr,
+                      ncode ? cmu.data_ptr<float>() : nullptr,
+                      ncode, (float)code_margin);
+    }
     C10_CUDA_CHECK(cudaGetLastError());
 }
 

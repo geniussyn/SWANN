@@ -33,7 +33,7 @@ POLICY_ROUND_ROBIN = 1   # give each seed lineage its turn
 
 METRIC_IP = 0   # distance = 1 - dot. Vectors must be L2-normalised.
 METRIC_L2 = 1   # distance = ||q - x||^2
-NCTR = 10        # expansions, distance evals, hash failures, exhausted,
+NCTR = 11        # expansions, distance evals, hash failures, exhausted,
                 # cache hits, cache slots claimed
 
 _EXT = None
@@ -173,14 +173,14 @@ class SearchState:
         return self.hash_failures.sum()
 
     def clone(self) -> "SearchState":
-        return SearchState(self.ids.clone(), self.dist.clone(), self.expanded.clone(),
-                           self.lineage.clone(), self.visited.clone(), self.counters.clone(),
-                           self.B, self.metric, self.team_size,
-                           self.V, self.policy, self.stop_eps, self.kstop,
-                           None if self.cache_id is None else self.cache_id.clone(),
-                           None if self.cache_d is None else self.cache_d.clone(),
-                           None if self.bound is None else self.bound.clone(),
-                           self.exclusive)
+        # By field name: the positional form this replaced had drifted out of the
+        # field order (stall_patience and crowd_frac were added in between), so
+        # kstop received a tensor and every clone failed.
+        import dataclasses
+        return dataclasses.replace(self, **{
+            f.name: getattr(self, f.name).clone()
+            for f in dataclasses.fields(self)
+            if isinstance(getattr(self, f.name), torch.Tensor)})
 
 
 def cache_size(J, B, D, share=4.0, cap=1 << 20):
@@ -279,7 +279,7 @@ def init_states(X, Qv, seeds, L=16, B=16, D=None,
 
 
 def advance(X, G, Qv, state: SearchState, delta_expansions: int,
-            active=None, codes=None) -> SearchState:
+            active=None, codes=None, two_phase=False) -> SearchState:
     """Advance every branch by up to delta more expansions, in place.
 
     `active` is an int32 list of flattened (query, branch) indices; when given,
@@ -313,7 +313,7 @@ def advance(X, G, Qv, state: SearchState, delta_expansions: int,
                   state.cache_id, state.cache_d, state.bound, int(state.exclusive),
                   int(state.stall_patience), float(state.crowd_frac),
                   active if active is not None else empty_i,
-                  cd, al, cm, float(mg))
+                  cd, al, cm, float(mg), int(bool(two_phase)))
     return state
 
 
@@ -403,7 +403,7 @@ def _merge_branches_tensor(ids: torch.Tensor, dist: torch.Tensor, k: int):
 
 
 def advance_chunked(X, G, Qv, state: SearchState, total: int, chunk: int,
-                    codes=None) -> int:
+                    codes=None, two_phase=False) -> int:
     """Advance in chunks, re-forming the grid over the branches still running.
 
     Returns the number of kernel launches. A branch is done when it reports no
@@ -419,7 +419,7 @@ def advance_chunked(X, G, Qv, state: SearchState, total: int, chunk: int,
             break
         step = min(chunk, total - spent)
         advance(X, G, Qv, state, step, active=alive.to(torch.int32).contiguous(),
-                codes=codes)
+                codes=codes, two_phase=two_phase)
         spent += step
         launches += 1
     return launches
@@ -428,7 +428,7 @@ def advance_chunked(X, G, Qv, state: SearchState, total: int, chunk: int,
 def search(X, G, Qv, seeds, k=10, L=16, B=16, metric=METRIC_IP, team_size=32,
            policy=POLICY_BEST, stop_eps=-1.0, shared_cache=False,
            shared_bound=False, exclusive=False, stall_patience=0, crowd_frac=0.0,
-           elide_visited=False, chunk=0, codes=None):
+           elide_visited=False, chunk=0, codes=None, two_phase=False):
     """init -> advance(budget) -> per-branch best-k -> merged top-k. One shot."""
     st = init_states(X, Qv, seeds, L=L, B=B, D=G.shape[1],
                      metric=metric, team_size=team_size, policy=policy,
@@ -437,9 +437,9 @@ def search(X, G, Qv, seeds, k=10, L=16, B=16, metric=METRIC_IP, team_size=32,
                      stall_patience=stall_patience, crowd_frac=crowd_frac,
                      elide_visited=elide_visited)
     if chunk:
-        advance_chunked(X, G, Qv, st, B, chunk, codes=codes)
+        advance_chunked(X, G, Qv, st, B, chunk, codes=codes, two_phase=two_phase)
     else:
-        advance(X, G, Qv, st, B, codes=codes)
+        advance(X, G, Qv, st, B, codes=codes, two_phase=two_phase)
     if _OVERFLOW_GUARD:
         st.check()
     bi, bd = branch_topk(st, k)
