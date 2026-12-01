@@ -73,13 +73,20 @@ class Index:
 
     # -- construction ----------------------------------------------------
     @classmethod
-    def build(cls, vectors, metric: str = "ip", degree: int = 96,
-              candidates: int = 128, alpha: float = 1.2, **kw) -> "Index":
-        """Build a graph over `vectors`. Minutes for a million rows."""
+    def build(cls, vectors, metric: str = "ip", degree: int | None = None,
+              method: str = "phi", candidates: int | None = None, alpha: float = 1.2,
+              build_options: dict | None = None, **kw) -> "Index":
+        """Build a graph over `vectors`: seconds for a million rows with the default
+        "phi" builder on an sm_80+ GPU, minutes with method="legacy".
+
+        `build_options` go to build_graph (C, ladder, cap, sym, engine, timings);
+        `candidates` and `alpha` are the legacy builder's knobs (`candidates` also
+        sets phi's C). Other keywords go to the Index constructor.
+        """
         from .build import build_graph
         X = _as_cuda(vectors)
-        G = build_graph(X, metric=metric, degree=degree,
-                        candidates=candidates, alpha=alpha)
+        G = build_graph(X, metric=metric, degree=degree, method=method,
+                        candidates=candidates, alpha=alpha, **(build_options or {}))
         return cls(X, G, metric=metric, **kw)
 
     # -- search ----------------------------------------------------------

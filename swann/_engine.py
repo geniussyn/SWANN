@@ -51,9 +51,7 @@ def ext():
         # otherwise. Naming one arch keeps the build off the "every arch torch
         # knows" path; the arch is part of the cache name so that two GPUs
         # sharing a cache directory never pick up each other's binary.
-        if "TORCH_CUDA_ARCH_LIST" not in os.environ:
-            major, minor = torch.cuda.get_device_capability()
-            os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
+        _default_arch()
         src = Path(__file__).parent / "csrc" / "local_search.cu"
         # SWANN_FLAGS: extra nvcc flags, e.g. "-DPIPE=0 -DTILE16_MIN=1000 -DFIX_CTR=0
         # -DADV2_MINB=0" to build with a merged feature switched off; the build
@@ -75,6 +73,49 @@ def ext():
         )
         code_engine(os.environ.get("SWANN_CODE_ENGINE", "auto"))
     return _EXT
+
+
+def _default_arch() -> None:
+    if "TORCH_CUDA_ARCH_LIST" not in os.environ:
+        major, minor = torch.cuda.get_device_capability()
+        os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
+
+
+_BUILD_EXT = None
+
+
+def has_build_ext() -> bool:
+    """True when the GPU has what the fast graph build needs: the int8/int4 MMA,
+    ldmatrix and cp.async instructions of sm_80 and up. Below that the build
+    runs the fp32 candidate sweep and a torch prune instead (swann/build.py)."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 0)
+
+
+def build_ext():
+    """Build (once, cached) and return the graph-build extension.
+
+    Separate from the search extension so that a search-only user never compiles
+    it, and so that its sm_80 requirement does not touch the search path, which
+    runs from sm_70. Same arch rule as ext(): the GPU that is here unless
+    TORCH_CUDA_ARCH_LIST says otherwise, with the arch in the cache name.
+    """
+    global _BUILD_EXT
+    if _BUILD_EXT is None:
+        if not has_build_ext():
+            raise RuntimeError("the fast graph build needs an sm_80 or newer GPU")
+        from torch.utils.cpp_extension import load
+        _default_arch()
+        csrc = Path(__file__).parent / "csrc"
+        tag = "_sm" + "".join(c for c in os.environ["TORCH_CUDA_ARCH_LIST"] if c.isalnum())
+        _BUILD_EXT = load(
+            name="swann_build" + tag,
+            sources=[str(csrc / "build_bind.cpp"), str(csrc / "build_knn.cu"),
+                     str(csrc / "build_prune.cu")],
+            extra_cuda_cflags=["-O3", "-lineinfo", "-std=c++17"],
+            extra_cflags=["-O3"],
+            verbose=False,
+        )
+    return _BUILD_EXT
 
 
 def code_engine(name: str = "auto") -> str:

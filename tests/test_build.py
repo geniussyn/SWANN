@@ -1,0 +1,179 @@
+"""The graph builders: exact candidates, and graphs that obey the table's contract.
+
+The candidate stage is checked against a torch brute force on real corpora (a slice
+of GIST and of DBpedia, when present), at recall@128 >= 0.9999. Every graph is
+checked for what the search kernel relies on: ids in range, no self loops, no
+duplicate edges, -1 only as trailing padding, and in-degree within the cap.
+
+Run: pytest tests/test_build.py      (SWANN_BUILD_N sets the real-corpus slice size)
+"""
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from swann import _engine as E                                         # noqa: E402
+from swann import build as B                                           # noqa: E402
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+needs_sm80 = pytest.mark.skipif(not (torch.cuda.is_available() and E.has_build_ext()),
+                                reason="the Tensor Core build needs sm_80+")
+
+N_REAL = int(os.environ.get("SWANN_BUILD_N", "100000"))
+CORPORA = {
+    "gist": ("/root/gist/X.npy", "l2"),
+    "dbpedia": ("/root/dbpedia_bgem3/out/corpus_emb.npy", "ip"),
+}
+
+
+def real(name, n=N_REAL):
+    path, metric = CORPORA[name]
+    if not Path(path).exists():
+        pytest.skip(f"{path} not present")
+    return torch.from_numpy(np.ascontiguousarray(np.load(path, mmap_mode="r")[:n])).cuda(), metric
+
+
+def synthetic(n, d, metric, dtype=torch.float32, seed=0):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    # a clustered corpus, so that neighbourhoods are not all alike
+    cent = torch.randn(max(4, n // 200), d, device="cuda", generator=g)
+    X = cent[torch.randint(0, cent.shape[0], (n,), device="cuda", generator=g)]
+    X = X + 0.5 * torch.randn(n, d, device="cuda", generator=g)
+    if metric == "ip":
+        X = X / X.norm(dim=1, keepdim=True)
+    return X.to(dtype).contiguous()
+
+
+def brute(X, C, metric):
+    """Exact top-C ids by fp32 distances on the stored values, self excluded."""
+    n = X.shape[0]
+    xn = torch.cat([(X[s:s + 65536].float() ** 2).sum(1) for s in range(0, n, 65536)])
+    out = []
+    for s in range(0, n, 2048):
+        A = X[s:s + 2048].float()
+        S = torch.cat([A @ X[c:c + 65536].float().T for c in range(0, n, 65536)], 1)
+        d = 1 - S if metric == "ip" else xn[s:s + 2048, None] - 2 * S + xn[None]
+        d[torch.arange(d.shape[0]), torch.arange(s, s + d.shape[0])] = float("inf")
+        out.append(torch.topk(d, C, dim=1, largest=False).indices)
+        del S, d
+    return torch.cat(out)
+
+
+def recall(got, truth):
+    hit = 0
+    for s in range(0, got.shape[0], 4096):
+        a, b = got[s:s + 4096].long(), truth[s:s + 4096].long()
+        hit += int((a[:, :, None] == b[:, None, :]).any(2).sum())
+    return hit / truth.numel()
+
+
+def check_graph(G, n, degree, cap):
+    assert G.shape == (n, degree) and G.dtype == torch.int32
+    Gc = G.long()
+    valid = Gc >= 0
+    assert bool((Gc[valid] < n).all()), "id out of range"
+    assert bool(((Gc == -1) | valid).all()), "only -1 may pad"
+    # -1 only at the end of a row: once a row is invalid it stays invalid
+    assert bool((valid[:, 1:] <= valid[:, :-1]).all()), "padding inside a row"
+    rows = torch.arange(n, device=G.device).view(-1, 1)
+    assert not bool(((Gc == rows) & valid).any()), "self loop"
+    big = torch.where(valid, Gc, torch.full_like(Gc, -1 - n) - torch.arange(degree, device=G.device))
+    srt = torch.sort(big, dim=1).values
+    assert not bool((srt[:, 1:] == srt[:, :-1]).any()), "duplicate edge"
+    if cap:
+        indeg = torch.bincount(Gc[valid], minlength=n)
+        assert int(indeg.max()) <= cap, f"in-degree {int(indeg.max())} over cap {cap}"
+    return valid.sum(1).float().mean().item()
+
+
+# ---------------------------------------------------------------- candidates
+@needs_sm80
+@pytest.mark.parametrize("name", ["gist", "dbpedia"])
+def test_candidates_exact_real(name):
+    from swann._knn import knn_candidates_tc
+    X, metric = real(name)
+    truth = brute(X, 128, metric)
+    for sym in (True, False):
+        stats = {}
+        idx, dst = knn_candidates_tc(X, 128, metric, sym=sym, stats=stats)
+        r = recall(idx, truth)
+        assert r >= 0.9999, (name, sym, r, stats)
+        assert bool((dst[:, 1:] >= dst[:, :-1]).all()), "distances not ascending"
+
+
+@needs_sm80
+@pytest.mark.parametrize("n,d,metric,dtype", [
+    (5003, 100, "l2", torch.float32),     # n off the 128-row tile, d off every padding
+    (3001, 100, "ip", torch.float16),
+    (4099, 2050, "ip", torch.float32),    # the packed-int4 path
+])
+def test_candidates_exact_odd_shapes(n, d, metric, dtype):
+    from swann._knn import knn_candidates_tc
+    X = synthetic(n, d, metric, dtype)
+    idx, _ = knn_candidates_tc(X, 64, metric)
+    assert recall(idx, brute(X, 64, metric)) >= 0.9999
+
+
+# ---------------------------------------------------------------- graphs
+@needs_sm80
+@pytest.mark.parametrize("name", ["gist", "dbpedia"])
+def test_phi_graph_real(name):
+    X, metric = real(name)
+    T = {}
+    G = B.build_graph(X, metric, timings=T)
+    deg = check_graph(G, X.shape[0], 64, 96)
+    assert deg > 40, deg
+
+
+@needs_sm80
+@pytest.mark.parametrize("n,d,metric,dtype", [
+    (5003, 100, "l2", torch.float32),
+    (3001, 100, "ip", torch.float16),
+    (777, 64, "l2", torch.float32),       # small enough for the plain sweep
+    (40, 16, "ip", torch.float32),        # fewer rows than candidates
+])
+def test_phi_graph_odd_shapes(n, d, metric, dtype):
+    X = synthetic(n, d, metric, dtype)
+    G = B.build_graph(X, metric, degree=32)
+    check_graph(G, n, 32, 48)
+
+
+def test_torch_engine_matches_cuda():
+    """The sm_70 fallback: same contract, and (where the kernels exist to compare
+    against) nearly the same graph -- they differ only by fp16 rounding in the prune."""
+    n, d, metric = 3001, 100, "l2"
+    X = synthetic(n, d, metric)
+    Gt = B.build_graph(X, metric, degree=32, engine="torch")
+    check_graph(Gt, n, 32, 48)
+    if not E.has_build_ext():
+        return
+    Gc = B.build_graph(X, metric, degree=32, engine="cuda")
+    a, b = Gt.long(), Gc.long()
+    same = ((a[:, :, None] == b[:, None, :]) & (a[:, :, None] >= 0)).any(2).sum().item()
+    assert same / max(1, int((b >= 0).sum())) > 0.97
+
+
+@needs_sm80
+def test_ladder_kernel_matches_torch():
+    n, d, metric = 4000, 96, "ip"
+    X = synthetic(n, d, metric)
+    cand, cdist = B.exact_candidates(X, 128, metric)
+    Fk = B.ladder_prune(B._half_rows(X), cand, cdist, 48, metric=metric, cuda=True)
+    Ft = B.ladder_prune(X.half().float(), cand, cdist, 48, metric=metric, cuda=False)
+    agree = (Fk == Ft).all(1).float().mean().item()
+    assert agree > 0.97, agree
+
+
+def test_legacy_unchanged():
+    n, d, metric = 2000, 64, "ip"
+    X = synthetic(n, d, metric)
+    G = B.build_graph(X, metric, method="legacy", degree=32, candidates=64)
+    Xg = X.float().contiguous()
+    c, dd = B.knn_candidates(Xg, 64, metric=metric)
+    ref = B.add_reverse(Xg, B.robust_prune(Xg, c, dd, 32, alpha=1.2, metric=metric), 32, alpha=1.2,
+                        metric=metric)
+    assert torch.equal(G, ref.to(torch.int32))
