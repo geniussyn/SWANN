@@ -163,3 +163,12 @@ scripts/           the two runners that drive the above
   year   = {2026}
 }
 ```
+
+## Graph builder (`build_graph(method="phi")`, default)
+
+The default builder computes exact top-128 candidates with a fused int8 (int4 at d >= 2048)
+Tensor Core kernel (symmetric upper-triangle tiles, per-row threshold filter, exact rescore),
+then prunes with an alpha ladder (1.0 -> 1.2, edges kept in admission order), merges reverse
+edges CAGRA-style and caps in-degree at 1.5x the degree. The MMA paths need sm_80+; older GPUs
+fall back to the fp32 path. `method="legacy"` keeps the original build. Note: the 1-bit
+two-phase search is IP-only; for L2 data (e.g. GIST) search with the exact path.
