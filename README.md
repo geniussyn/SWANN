@@ -124,21 +124,34 @@ them. The Tensor Cores remove work, not bytes.
 
 ## Measured (A100-SXM4-80GB, provisional)
 
-All times include every stage (seed selection, search, merge, rescore). Ratios
-are taken at equal recall@10 against cuVS CAGRA with an fp16 dataset and its
-own graph. Details, protocols and caveats are in
-[docs/tc-mma.md](docs/tc-mma.md).
+All times include every stage (seed selection, search, merge, rescore).
 
-| corpus | batch | recall 0.95 | recall 0.99 |
+Ratios are taken at equal recall@10 against **tuned** cuVS CAGRA:
+- fp16 dataset, on its own graph built with `nn_descent` (better than the
+  default `ivf_pq` on all three corpora we tried);
+- swept over itopk up to 2048 with `multi_cta`. `single_cta` refuses
+  itopk > 512.
+
+Details, protocols and caveats are in [docs/tc-mma.md](docs/tc-mma.md).
+
+| corpus | batch | SWANN fp16 + TC, 0.95 / 0.99 | SWANN 4-bit + TC, 0.95 / 0.99 |
 |---|---|---:|---:|
-| MS MARCO 1M, Cohere v3 (d=1024), 10k queries | 10,000 | 4-bit + TC: 3.2× | 4-bit + TC: 4.2× |
-| MS MARCO 1M, Qwen3-Embedding-8B (d=4096), 6,980 real dev queries | 6,980 | 4.3× | 22× |
+| MS MARCO 1M, Cohere v3 (d=1024), 10k doc queries | 10,000 | 2.3× / 2.0× | 2.2× / 2.4× |
+| MS MARCO 1M, Qwen3-Embedding-8B (d=4096), 6,980 real dev queries | 6,980 | 2.5× / 3.3× | 2.6× / 4.7×\* |
 
-- On the d=4096 corpus, CAGRA saturates at recall 0.994 on the real
-  (out-of-distribution) queries.
-- At that recall, SWANN with Tensor Cores is about 22× faster in either format.
-- These numbers are from one A100. The paper's device is an RTX PRO 6000, where
-  the engine choice differs (see the table above).
+\* The 4-bit d=4096 row was measured in a separate run (`bench/tc4_bench.py`)
+from the tuned CAGRA. A same-run re-measurement is pending.
+
+- **The speedup comes mostly from the search, not the graph.** On the same
+  graph (CAGRA's own or SWANN's), SWANN's search is 1.3–3× faster than
+  CAGRA's. SWANN's exact-candidate graph adds speed only at high recall: 1.2×
+  at 0.99 and 1.5× at 0.995 on the d=4096 corpus. That graph costs 3–6× the
+  build time of CAGRA's `nn_descent` graph.
+- **These numbers are from one A100.** The paper's device is an RTX PRO 6000,
+  where the engine choice differs (see the table above).
+- **Correction.** An earlier version of this section quoted 22× at recall 0.99.
+  That figure was measured against CAGRA with its default `ivf_pq` graph and
+  itopk ≤ 512. Tuned CAGRA is 4.7× faster at that point.
 
 ## Layout
 

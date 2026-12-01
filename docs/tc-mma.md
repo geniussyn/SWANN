@@ -127,22 +127,32 @@ The decode work per candidate grows with d, so removing it pays more at the pape
 - **Corpus:** BEIR MS MARCO passages, 1M documents (all 7,433 dev-relevant passages plus a uniform sample).
 - **Queries:** the 6,980 real dev queries, encoded with the retrieval instruction and submitted as one batch.
 - **Graph:** G_d64.
-- **CAGRA:** cuVS fp16 with its own graph, swept over itopk ≤ 512 (cuVS aborted above that).
 - **Times** include every stage.
 
-| recall@10 | CAGRA fp16 | SWANN fp16 (orig) | SWANN fp16 two-phase + TC | SWANN 4-bit (CUDA cores) | SWANN 4-bit + int8 TC |
-|---|---:|---:|---:|---:|---:|
-| 0.95 | 113k | 144k (1.3x) | 448k (4.0x) | 268k | 481k (4.3x) |
-| 0.99 | 11.7k | 84k (7.2x) | 268k (22.9x) | 140k | 259k (22.2x) |
-| 0.994 (CAGRA's max) | 7.4k | 58k (7.7x) | 170k (22.9x) | 89k | 162k (21.9x) |
+| recall@10 | CAGRA, tuned | CAGRA, untuned | SWANN fp16 (orig) | SWANN fp16 + TC | SWANN 4-bit (CUDA cores) | SWANN 4-bit + int8 TC |
+|---|---:|---:|---:|---:|---:|---:|
+| 0.95 | 188k | 113k | 144k | 465k (2.5x) | 268k | 481k (2.6x)* |
+| 0.99 | 55k | 11.7k | 84k | 180k (3.3x) | 140k | 259k (4.7x)* |
+| 0.995 | 24k | not reached | – | 77k (3.2x) | 69k | 157k (6.5x)* |
 
-Ratios in parentheses are against CAGRA.
+Ratios in parentheses are against **tuned** CAGRA.
+- **Tuned CAGRA:** cuVS fp16 on its own graph built with `nn_descent`, swept over itopk up to 2048 with `multi_cta`. `single_cta` refuses itopk > 512; that limit, not a crash, was why the first sweep stopped there.
+- **SWANN fp16 + TC** comes from the same run as tuned CAGRA. \* The 4-bit columns come from a separate run (`bench/tc4_bench.py`); a same-run re-measurement is pending.
+- **Correction.** An earlier version of this section compared against untuned CAGRA: default `ivf_pq` graph, itopk ≤ 512. It quoted 22x at recall 0.99. Against tuned CAGRA the ratio is 3.3–4.7x.
+- **Real queries are harder for every graph search.** They are short questions with an instruction prefix, out of distribution for a passage graph. Even tuned CAGRA falls to 55k QPS at recall 0.99.
 
-Why the ratios to CAGRA are larger here than in the draft:
-- Real queries are out of distribution for a passage graph: short questions with an instruction prefix.
-- CAGRA's single-entry search saturates at recall 0.994 and falls below 10k QPS above recall 0.99.
-- SWANN's V seeds near the query largely avoid this.
-- With documents as queries, as in the draft, the gap is much smaller (draft: 2.41x at 0.99 on MS MARCO-Q).
+**Same-graph comparison** (fp16, same run; the speedup comes mostly from the search):
+
+| | MS MARCO d=4096 | MS MARCO d=1024 | NYTimes |
+|---|---:|---:|---:|
+| SWANN search / CAGRA search, both on CAGRA's `nn_descent` graph | 2.5–2.95x | 1.9–2.3x | 1.4–2.2x |
+| SWANN search / CAGRA search, both on SWANN's graph | 1.8–2.5x | 1.6–1.9x | 1.3–2.5x |
+
+With the search fixed, swapping CAGRA's graph for SWANN's:
+- **SWANN search:** ~1.0x up to recall 0.97; 1.2x at 0.99 and 1.5x at 0.995 (d=4096).
+- **CAGRA search:** 1.1–1.8x.
+
+SWANN's exact-candidate graph builds in 3–6x the time of CAGRA's `nn_descent` graph (d=4096: 137 s vs 44 s; provisional). Pruning CAGRA's candidates with SWANN's rule does not reproduce its quality: at recall 0.99 on d=4096, 33k QPS vs 180k with exact candidates. The graph's advantage comes from the exact candidates.
 
 Within SWANN, the Tensor Cores give:
 - 1.8–2.3x on the 4-bit path;
