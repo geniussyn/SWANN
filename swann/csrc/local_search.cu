@@ -535,18 +535,19 @@ __device__ __forceinline__ void warp_code_popc(const unsigned* __restrict__ plan
 // Score the nc fresh candidates k_v[0..nc) of one expansion, whole block. The
 // tile shape and the load schedule change only how the integers are computed,
 // never their values.
+template <int NTH = BLOCK>   // threads in the block (the V-pack kernel runs 64 x pack)
 __device__ __forceinline__ void score_codes(const unsigned* __restrict__ planes, int pstride,
                                             const int* __restrict__ codes, int cwords,
                                             const int* k_v, int nc, int* k_S, int* k_pc, int tid) {
     const int wid = tid >> 5, l32 = tid & 31;
     if (!SWANN_HAS_B1MMA || d_code_engine == 1) {
-        for (int base = wid * 8; base < nc; base += BLOCK / 32 * 8)
+        for (int base = wid * 8; base < nc; base += NTH / 32 * 8)
             warp_code_popc(planes, pstride, codes, cwords, k_v, base, nc, k_S, k_pc, l32);
         return;
     }
 #if TILE16_MIN <= MAXD
     if (nc >= TILE16_MIN && cwords <= PIPE_MAXCW) {
-        for (int base = wid * 16; base < nc; base += BLOCK / 32 * 16) {
+        for (int base = wid * 16; base < nc; base += NTH / 32 * 16) {
             if ((PIPE & 1) && cwords == 32)
                 warp_code_tile16<2>(planes, pstride, codes, cwords, k_v, base, nc, k_S, k_pc, l32);
             // (no <8> preload: 16 uint4 in flight would raise the kernel's register
@@ -557,7 +558,7 @@ __device__ __forceinline__ void score_codes(const unsigned* __restrict__ planes,
     } else
 #endif
     {
-        for (int base = wid * 8; base < nc; base += BLOCK / 32 * 8) {
+        for (int base = wid * 8; base < nc; base += NTH / 32 * 8) {
             if ((PIPE & 1) && cwords == 32)
                 warp_code_tile_u<2>(planes, pstride, codes, cwords, k_v, base, nc, k_S, k_pc, l32);
             else if ((PIPE & 1) && cwords == 128 && cwords <= PIPE_MAXCW)
@@ -1258,6 +1259,326 @@ template <int TEAM, typename XT>
 __global__ void __launch_bounds__(BLOCK, ADV2_MINB > 0 ? ADV2_MINB : 1)
 advance2o_kernel(ADVANCE_PARAMS) { advance_body<TEAM, XT, true>(ADVANCE_ARGS); }
 
+// ---------------------------------------------------------------------------
+// V-pack (pack = k in {2, 4}): k branches of the same query share one CTA of 64 k threads,
+// two-phase only. Every branch still expands its own nearest unexpanded candidate each step
+// and keeps its own queue, budget and counters; what is shared is the query (sq, the bit
+// planes, <q, mu>), the Tensor Core tiles and the barriers. Thread t owns candidate slot t:
+// branch t / 64, neighbour t % 64 (so D <= 64). The fresh candidates of all k branches form
+// one list, so phase 1 runs on m16 tiles far more often (nc >= 33), and phase 3 packs the
+// survivors of all k branches onto the teams.
+//
+// Semantics, relative to one CTA per branch:
+//  * lockstep: the CTA steps until all its branches have stopped; a stopped branch's slots
+//    idle. advance_chunked re-pairs the surviving branches of each query between chunks
+//    (pair_list), so a CTA's partners are re-drawn every `chunk` expansions.
+//  * dedup: co-resident branches are deduplicated by the shared cache's claim, which they
+//    reach in the same round trip as before: in exclusive mode a node whose slot this
+//    branch did not claim (another branch's -- co-resident or not -- or its own earlier,
+//    code-skipped visit) is skipped outright in phase 1, instead of being scored and then
+//    dropped as `taken`. That removes the duplicate's code / vector read; results differ
+//    from pack = 1 only by the order in which concurrent branches claim nodes.
+//  * the policy is POLICY_BEST; round robin, crowd_frac, stall_patience and cinit are not
+//    supported (checked on the host).
+// `active`, when given, is a pair list of k flattened (query, branch) indices per CTA, -1
+// padded, all of one query (built by _engine.pair_list).
+template <int TEAM, typename XT, int NB>
+__device__ __forceinline__ void advance2p_body(ADVANCE_PARAMS) {
+    constexpr int NT = 64 * NB, SEG = 64;
+    const int tid = threadIdx.x;
+    const int team = tid / TEAM, lane = tid % TEAM, nteams = NT / TEAM;
+    const unsigned tmask = team_mask<TEAM>(tid);
+    const int b = tid / SEG, l64 = tid % SEG;
+    const int q = active ? active[blockIdx.x * NB] / J : (int)blockIdx.y;
+    (void)policy; (void)V; (void)stall_patience; (void)crowd_frac; (void)cinit;
+
+    extern __shared__ __align__(16) char smem_p[];
+    const int pstride = cwords + 16;
+    float* sq = (float*)smem_p;                                 // dim floats (dim % 4 == 0 here)
+    unsigned* planes = (unsigned*)(sq + dim);
+    int* s_id = (int*)(planes + QPLANES * pstride);
+    float* s_d = (float*)(s_id + NB * L);
+    int* n_id = (int*)(s_d + NB * L);
+    float* n_d = (float*)(n_id + NB * L);
+    int* c_id = (int*)(n_d + NB * L);
+    float* c_d = (float*)(c_id + NT);
+    int* c_l = (int*)(c_d + NT);
+    int* k_v = c_l + NT; int* k_nidx = k_v + NT; int* k_slot = k_nidx + NT; int* k_clm = k_slot + NT;
+    int* k_S = k_clm + NT; int* k_pc = k_S + NT; float* k_al = (float*)(k_pc + NT);
+    unsigned char* s_e = (unsigned char*)(k_al + NT);
+    unsigned char* s_l = s_e + NB * L; unsigned char* n_e = s_l + NB * L; unsigned char* n_l = n_e + NB * L;
+
+    __shared__ int s_flat[NB], s_par[NB], s_plin[NB], s_expb[NB], s_exp0[NB], s_done[NB], s_exh[NB];
+    __shared__ int s_nkeep[NB], s_nce, s_ncx, s_ns, s_alive;
+    __shared__ float s_rad[NB], s_gb;
+    __shared__ float s_qmu, s_qsum, s_qlo, s_qdel;
+    __shared__ float s_red[2][NT / 32];
+    __shared__ int s_c[NB][NCTR];
+
+    if (tid < NB) {
+        int flat;
+        if (active) flat = active[blockIdx.x * NB + tid];
+        else { const int j = blockIdx.x * NB + tid; flat = (j < J) ? q * J + j : -1; }
+        s_flat[tid] = flat;
+        s_done[tid] = (flat < 0); s_exh[tid] = 0;
+        const int e0 = (flat >= 0) ? counters[(size_t)flat * NCTR] : 0;
+        s_expb[tid] = e0; s_exp0[tid] = e0;
+    }
+    for (int i = tid; i < NB * NCTR; i += NT) (&s_c[0][0])[i] = 0;
+    for (int t = tid; t < dim; t += NT) sq[t] = Qv[(size_t)q * dim + t];
+    {   // <q, mu> and sum(q): advance_body's reduction exactly (first BLOCK threads, same
+        // partition and order), so every estimate is bit-identical to pack = 1
+        float a = 0.f, bb = 0.f;
+        if (tid < BLOCK)
+            for (int t = tid; t < dim; t += BLOCK) { const float qt = Qv[(size_t)q * dim + t]; a += qt * cmu[t]; bb += qt; }
+        for (int off = 16; off > 0; off >>= 1) {
+            a += __shfl_xor_sync(0xffffffffu, a, off); bb += __shfl_xor_sync(0xffffffffu, bb, off);
+        }
+        if ((tid & 31) == 0) { s_red[0][tid >> 5] = a; s_red[1][tid >> 5] = bb; }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float x = 0.f, y = 0.f;
+        for (int w = 0; w < BLOCK / 32; ++w) { x += s_red[0][w]; y += s_red[1][w]; }
+        s_qmu = x; s_qsum = y;
+    }
+    __syncthreads();
+    {   // quantise q to QPLANES bit-planes, once per launch
+        float lo = FLT_MAX, hi = -FLT_MAX;
+        for (int t = tid; t < dim; t += NT) { lo = fminf(lo, sq[t]); hi = fmaxf(hi, sq[t]); }
+        for (int off = 16; off > 0; off >>= 1) {
+            lo = fminf(lo, __shfl_xor_sync(0xffffffffu, lo, off)); hi = fmaxf(hi, __shfl_xor_sync(0xffffffffu, hi, off));
+        }
+        if ((tid & 31) == 0) { s_red[0][tid >> 5] = lo; s_red[1][tid >> 5] = hi; }
+        __syncthreads();
+        if (tid == 0) {
+            for (int w = 0; w < NT / 32; ++w) { lo = fminf(lo, s_red[0][w]); hi = fmaxf(hi, s_red[1][w]); }
+            s_qlo = lo; s_qdel = (hi > lo) ? (hi - lo) / (float)((1 << QPLANES) - 1) : 1.f;
+        }
+        __syncthreads();
+        const float qlo = s_qlo, qinv = 1.f / s_qdel;
+        const int wid = tid >> 5, l32 = tid & 31;
+        for (int w = wid; w < cwords; w += NT / 32) {
+            const int i = w * 32 + l32;
+            int qq = 0;
+            if (i < dim) qq = min((1 << QPLANES) - 1, max(0, __float2int_rn((sq[i] - qlo) * qinv)));
+            #pragma unroll
+            for (int j = 0; j < QPLANES; ++j) {
+                const unsigned bits = __ballot_sync(0xffffffffu, (qq >> j) & 1);
+                if (l32 == 0) planes[j * pstride + w] = bits;
+            }
+        }
+    }
+    for (int i = tid; i < NB * L; i += NT) {
+        const int bb = i / L, f = s_flat[bb];
+        if (f >= 0) {
+            const size_t g = (size_t)f * L + i % L;
+            s_id[i] = ids[g]; s_d[i] = dist[g]; s_e[i] = expd[g]; s_l[i] = lin[g];
+        } else { s_id[i] = -1; s_d[i] = FLT_MAX; s_e[i] = 1; s_l[i] = 0; }
+    }
+    float gb_pref = FLT_MAX;
+    if (bound && tid == 0) gb_pref = ((volatile float*)bound)[q];
+    const int kr = (kstop < L) ? kstop : L;
+    int*   cid = (Hc > 0) ? cache_id + (size_t)q * Hc : nullptr;
+    float* cdd = (Hc > 0) ? cache_d  + (size_t)q * Hc : nullptr;
+    __syncthreads();
+
+    for (;;) {
+        // ---- selection: thread bb picks branch bb's parent (stop rule and budget per branch)
+        c_id[tid] = -1; c_d[tid] = FLT_MAX; c_l[tid] = 0;
+        if (tid == 0) { s_nce = 0; s_ncx = 0; s_ns = 0; s_alive = 0; s_gb = gb_pref; }
+        if (tid < NB) s_nkeep[tid] = 0;
+        __syncwarp();
+        if (tid < NB) {
+            const int bb = tid;
+            s_par[bb] = -1;
+            if (!s_done[bb]) {
+                const int* qi = s_id + bb * L; const float* qdd = s_d + bb * L; unsigned char* qe = s_e + bb * L;
+                float radius = (kr > 0 && qi[kr - 1] >= 0) ? qdd[kr - 1] : FLT_MAX;
+                if (bound && s_gb < radius) radius = s_gb;
+                const bool early = (stop_eps >= 0.f);
+                const float limit = (radius == FLT_MAX) ? FLT_MAX : radius * (1.f + stop_eps);
+                s_rad[bb] = limit;
+                const bool budget = (s_expb[bb] >= max_expansions) || (s_expb[bb] - s_exp0[bb] >= delta);
+                int found = -1;
+                if (!budget)
+                    for (int i = 0; i < L; ++i)
+                        if (qi[i] >= 0 && qe[i] == 0) { if (!early || qdd[i] <= limit) found = i; break; }
+                if (found >= 0) {
+                    qe[found] = 1; s_par[bb] = qi[found]; s_plin[bb] = s_l[bb * L + found];
+                    s_expb[bb] += 1; atomicAdd(&s_alive, 1);
+                } else {
+                    s_done[bb] = 1;
+                    if (!budget) s_exh[bb] = 1;
+                }
+            }
+        }
+        __syncthreads();
+        if (s_alive == 0) break;
+        const int p = s_par[b];
+        const int plin = (p >= 0) ? s_plin[b] : 0;
+        const bool have_rad = (p >= 0) && (s_rad[b] != FLT_MAX);
+
+        // ---- phase 1: probe every neighbour of every branch's parent, one thread each
+        if (p >= 0 && l64 < D) {
+            const int v = G[(size_t)p * D + l64];
+            if (v >= 0) {
+                float al_v = 0.f;
+                if (have_rad) {
+                    if ((PIPE & 2) && cwords <= PIPE_MAXCW) {
+                        const char* cp = reinterpret_cast<const char*>(codes + (size_t)v * cwords);
+                        for (int o = 0; o < cwords * 4; o += 128) pf_l2(cp + o);
+                    }
+                    al_v = __ldg(alpha + v);
+                }
+                int isnew = 1;
+                if (H > 1) isnew = hash_insert(visited + (size_t)s_flat[b] * H, H, v,
+                                               &counters[(size_t)s_flat[b] * NCTR + 2]);
+                if (isnew) {
+                    int slot = -1, claimed = 0;
+                    bool fresh = true;
+                    if (Hc > 0) {
+                        slot = cache_slot(cid, Hc, v, &claimed);
+                        if (slot >= 0 && !claimed) {
+                            atomicAdd(&s_c[b][4], 1);
+                            if (exclusive) fresh = false;        // someone's claim: leave it to them
+                            else {
+                                const float d = ((volatile float*)cdd)[slot];
+                                if (d != FLT_MAX) { fresh = false; c_id[tid] = v; c_d[tid] = d; c_l[tid] = plin; }
+                            }
+                        }
+                    }
+                    if (fresh) {   // estimated ones from the front, unestimated (no radius yet) from the back
+                        const int k = have_rad ? atomicAdd(&s_nce, 1) : NT - 1 - atomicAdd(&s_ncx, 1);
+                        k_v[k] = v; k_nidx[k] = tid; k_slot[k] = slot; k_clm[k] = claimed; k_al[k] = al_v;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        const int nce = s_nce, ncx = s_ncx;
+        // ---- phase 2: one estimate over the fresh candidates of all NB branches
+        if (nce > 0) score_codes<NT>(planes, pstride, codes, cwords, k_v, nce, k_S, k_pc, tid);
+        __syncthreads();
+        bool surv = false;
+        if (tid < nce) {
+            const float sset = s_qlo * (float)k_pc[tid] + s_qdel * (float)k_S[tid];
+            const float est = 1.f - (k_al[tid] * (2.f * sset - s_qsum) + s_qmu);
+            const int sl = k_nidx[tid], bb = sl / SEG;
+            if (est > s_rad[bb] + cmargin) {
+                atomicAdd(&s_c[bb][10], 1);
+                c_id[sl] = k_v[tid]; c_d[sl] = FLT_MAX; c_l[sl] = s_plin[bb];
+            } else surv = true;
+        }
+        __syncthreads();
+        if (surv) k_S[atomicAdd(&s_ns, 1)] = tid;
+        if (tid < ncx) k_S[atomicAdd(&s_ns, 1)] = NT - 1 - tid;
+        __syncthreads();
+        const int ns = s_ns;
+        // ---- phase 3: exact distances of all survivors, packed onto the teams
+        for (int r = team; r < ns; r += nteams) {
+            const int k = k_S[r];
+            const int vv = k_v[k], sl = k_nidx[k], slot = k_slot[k], claimed = k_clm[k];
+            const float d = team_dist_ahead<TEAM, XT>(sq, X + (size_t)vv * dim, dim, metric, lane, tmask);
+            if (lane == 0) {
+                const int bb = sl / SEG;
+                if (slot >= 0) { ((volatile float*)cdd)[slot] = d; atomicAdd(&s_c[bb][5], 1); }
+                atomicAdd(&s_c[bb][1], 1);
+                if (!(exclusive && slot >= 0 && !claimed)) { c_id[sl] = vv; c_d[sl] = d; c_l[sl] = s_plin[bb]; }
+            }
+        }
+        __syncthreads();
+        // ---- per branch: compaction (into k_v / k_al / k_pc), segmented bitonic sort, merge-path
+        const float worst = (s_id[b * L + L - 1] >= 0) ? s_d[b * L + L - 1] : FLT_MAX;
+        const int kv = c_id[tid]; const float kd = c_d[tid]; const int kl = c_l[tid];
+        const bool keep = (kv >= 0) && (worst == FLT_MAX || kd <= worst);
+        const int pos = keep ? atomicAdd(&s_nkeep[b], 1) : -1;
+        __syncthreads();
+        int mk = 0;
+        #pragma unroll
+        for (int x = 0; x < NB; ++x) mk = max(mk, s_nkeep[x]);
+        int msort = 2; while (msort < mk) msort <<= 1;
+        if (msort > SEG) msort = SEG;
+        int* sid = k_v; float* sdd = k_al; int* slin = k_pc;
+        if (keep) { sid[b * SEG + pos] = kv; sdd[b * SEG + pos] = kd; slin[b * SEG + pos] = kl; }
+        if (l64 >= s_nkeep[b] && l64 < msort) { sid[b * SEG + l64] = -1; sdd[b * SEG + l64] = FLT_MAX; slin[b * SEG + l64] = 0; }
+        if (tid < NB) { s_c[tid][8] += s_nkeep[tid]; s_c[tid][9] += (s_par[tid] >= 0); }
+        __syncthreads();
+        for (int k = 2; k <= msort; k <<= 1) {
+            for (int s = k >> 1; s > 0; s >>= 1) {
+                const int ixj = l64 ^ s;
+                if (l64 < msort && ixj > l64) {
+                    const int i0 = b * SEG + l64, i1 = b * SEG + ixj;
+                    const bool asc = ((l64 & k) == 0);
+                    const bool need = asc ? lt(sdd[i1], sid[i1], sdd[i0], sid[i0]) : lt(sdd[i0], sid[i0], sdd[i1], sid[i1]);
+                    if (need) {
+                        float td = sdd[i0]; sdd[i0] = sdd[i1]; sdd[i1] = td;
+                        int ti = sid[i0]; sid[i0] = sid[i1]; sid[i1] = ti;
+                        int tl = slin[i0]; slin[i0] = slin[i1]; slin[i1] = tl;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        {
+            // merge with this branch's own run length (pow2 >= its kept count), as pack = 1
+            // would: the shared msort only sizes the sort, and an extra padding empty
+            // (-1, FLT_MAX) would order ahead of a queue entry whose distance is FLT_MAX
+            int mb = 2; while (mb < s_nkeep[b]) mb <<= 1;
+            const int msort = (mb < SEG) ? mb : SEG;
+            const int* A_id = s_id + b * L; const float* A_d = s_d + b * L;
+            const int* C_id = sid + b * SEG; const float* C_d = sdd + b * SEG;
+            for (int o = l64; o < L; o += SEG) {
+                int lo = max(0, o - msort), hi = min(o, L);
+                while (lo < hi) {
+                    const int i = (lo + hi) >> 1, j = o - i;
+                    if (j > 0 && !lt(C_d[j - 1], C_id[j - 1], A_d[i], A_id[i])) lo = i + 1;
+                    else hi = i;
+                }
+                const int i = lo, j = o - i;
+                const bool takeA = (j >= msort) || (i < L && lt(A_d[i], A_id[i], C_d[j], C_id[j]));
+                const int oo = b * L + o;
+                if (takeA) { n_id[oo] = A_id[i]; n_d[oo] = A_d[i]; n_e[oo] = s_e[b * L + i]; n_l[oo] = s_l[b * L + i]; }
+                else { n_id[oo] = C_id[j]; n_d[oo] = C_d[j]; n_e[oo] = 0; n_l[oo] = (unsigned char)slin[b * SEG + j]; }
+                if (n_id[oo] < 0) { n_d[oo] = FLT_MAX; n_e[oo] = 1; n_l[oo] = 0; }
+            }
+        }
+        __syncthreads();
+        for (int i = tid; i < NB * L; i += NT) { s_id[i] = n_id[i]; s_d[i] = n_d[i]; s_e[i] = n_e[i]; s_l[i] = n_l[i]; }
+        if (bound && tid < NB && s_par[tid] >= 0 && kr > 0 && n_id[tid * L + kr - 1] >= 0)
+            bound_min(bound + q, n_d[tid * L + kr - 1]);
+        __syncthreads();
+        if (bound && tid == 0) gb_pref = ((volatile float*)bound)[q];
+    }
+
+    for (int i = tid; i < NB * L; i += NT) {
+        const int f = s_flat[i / L];
+        if (f < 0) continue;
+        const size_t g = (size_t)f * L + i % L;
+        ids[g] = s_id[i]; dist[g] = s_d[i]; expd[g] = s_e[i]; lin[g] = s_l[i];
+    }
+    __syncthreads();
+    if (tid < NB && s_flat[tid] >= 0) {
+        int* ctr = counters + (size_t)s_flat[tid] * NCTR;
+        ctr[0] = s_expb[tid];
+        if (s_exh[tid]) ctr[3] = 1;
+        ctr[1] += s_c[tid][1]; ctr[4] += s_c[tid][4]; ctr[5] += s_c[tid][5];
+        ctr[8] += s_c[tid][8]; ctr[9] += s_c[tid][9]; ctr[10] += s_c[tid][10];
+    }
+}
+
+template <int TEAM, typename XT>
+__global__ void __launch_bounds__(128) advance2p2_kernel(ADVANCE_PARAMS) { advance2p_body<TEAM, XT, 2>(ADVANCE_ARGS); }
+template <int TEAM, typename XT>
+__global__ void __launch_bounds__(256) advance2p4_kernel(ADVANCE_PARAMS) { advance2p_body<TEAM, XT, 4>(ADVANCE_ARGS); }
+
+static inline size_t shmem_advance2p(int dim, int L, int cwords, int NB) {
+    const int NT = 64 * NB;
+    return (size_t)dim * 4 + (size_t)QPLANES * (cwords + 16) * 4
+         + (size_t)NB * L * (4 + 4 + 4 + 4 + 1 + 1 + 1 + 1)
+         + (size_t)NT * (3 + 7) * 4 + 16;
+}
+
 // Shared memory a block needs: the query vector, plus the queue and candidate
 // buffers at their actual widths. Must match the carve-up in the kernels.
 static inline size_t shmem_init(int dim, int V) {
@@ -1361,7 +1682,7 @@ void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
              int64_t exclusive, int64_t stall_patience, double crowd_frac,
              torch::Tensor active, torch::Tensor codes, torch::Tensor alpha,
              torch::Tensor cmu, double code_margin, int64_t two_phase, double code_init,
-             int64_t occ_mode) {
+             int64_t occ_mode, int64_t pack) {
     check_common(X, Qv, ids, dist, expd, visited, counters);
     TORCH_CHECK(lin.scalar_type() == torch::kUInt8 && lin.is_contiguous(), "lineage: contiguous uint8");
     TORCH_CHECK(G.is_cuda() && G.scalar_type() == torch::kInt32 && G.is_contiguous(), "G: contiguous cuda int32");
@@ -1419,6 +1740,35 @@ void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
                       ncode ? alpha.data_ptr<float>() : nullptr, \
                       ncode ? cmu.data_ptr<float>() : nullptr, \
                       ncode, (float)code_margin, (float)code_init
+    if (pack > 1) {                       // V-pack: `pack` branches of one query per CTA
+        TORCH_CHECK(pack == 2 || pack == 4, "pack must be 1, 2 or 4");
+        TORCH_CHECK(two_phase && ncode, "pack needs the two-phase path and codes");
+        TORCH_CHECK(D <= 64, "pack needs D <= 64 (64 threads, one per neighbour, per branch)");
+        TORCH_CHECK(policy == POLICY_BEST && stall_patience == 0 && crowd_frac <= 0.0 && code_init < 0.0,
+                    "pack supports POLICY_BEST without stall_patience, crowd_frac or cinit");
+        TORCH_CHECK(dim % 4 == 0, "pack needs dim % 4 == 0");
+        TORCH_CHECK(!nact || nact % pack == 0, "pack: active must be a pair list (pack entries per CTA)");
+        const size_t shp = shmem_advance2p(dim, L, ncode, (int)pack);
+        TORCH_CHECK(shp <= 48u * 1024u, "pack needs ", shp, " B of shared memory; lower L or pack");
+        const dim3 gp = nact ? dim3(nact / pack, 1) : dim3((J + pack - 1) / pack, ids.size(0));
+#define PACK_LAUNCH(KER, NT_, T, XP) \
+        switch (team_size) { \
+            case 4:  KER<4,  T><<<gp, NT_, shp, stream>>>(XP, ADV_LAUNCH_ARGS); break; \
+            case 8:  KER<8,  T><<<gp, NT_, shp, stream>>>(XP, ADV_LAUNCH_ARGS); break; \
+            case 16: KER<16, T><<<gp, NT_, shp, stream>>>(XP, ADV_LAUNCH_ARGS); break; \
+            case 32: KER<32, T><<<gp, NT_, shp, stream>>>(XP, ADV_LAUNCH_ARGS); break; \
+            default: TORCH_CHECK(false, "team_size must be 4, 8, 16 or 32"); }
+        if (X.scalar_type() == torch::kFloat32) {
+            if (pack == 2) { PACK_LAUNCH(advance2p2_kernel, 128, float, X.data_ptr<float>()); }
+            else           { PACK_LAUNCH(advance2p4_kernel, 256, float, X.data_ptr<float>()); }
+        } else {
+            if (pack == 2) { PACK_LAUNCH(advance2p2_kernel, 128, __half, (__half*)X.data_ptr<at::Half>()); }
+            else           { PACK_LAUNCH(advance2p4_kernel, 256, __half, (__half*)X.data_ptr<at::Half>()); }
+        }
+#undef PACK_LAUNCH
+        C10_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     static int nsm = 0;
     if (!nsm) { int dev; cudaGetDevice(&dev); cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev); }
     const long long nblocks = (long long)grid.x * grid.y;

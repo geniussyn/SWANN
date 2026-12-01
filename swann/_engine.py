@@ -307,7 +307,7 @@ def init_states(X, Qv, seeds, L=16, B=16, D=None,
 
 
 def advance(X, G, Qv, state: SearchState, delta_expansions: int,
-            active=None, codes=None, two_phase=False) -> SearchState:
+            active=None, codes=None, two_phase=False, pack=1) -> SearchState:
     """Advance every branch by up to delta more expansions, in place.
 
     `active` is an int32 list of flattened (query, branch) indices; when given,
@@ -328,6 +328,14 @@ def advance(X, G, Qv, state: SearchState, delta_expansions: int,
     radius yet -- its first expansion -- a provisional one: the kr-th smallest
     of the queue's exact distances and the fresh candidates' estimates, and a
     candidate whose estimate exceeds it * (1 + eps) + cinit is skipped (two-phase).
+
+    `pack` (V-pack, two-phase only): 1 = one CTA per branch (default, unchanged). 2 or 4 =
+    that many branches of one query share a CTA: each still expands its own nearest
+    unexpanded candidate with its own queue and budget, but their fresh candidates are
+    estimated in one Tensor Core pass and their survivors scored by one set of teams. With
+    pack > 1, `active` is a pair list (see `pair_list`). Needs D <= 64, POLICY_BEST and no
+    stall / crowd / cinit. In exclusive mode a node this branch did not claim is skipped
+    before it is scored (pack = 1 scores it and then drops it).
     """
     assert G.is_cuda and G.dtype == torch.int32 and G.is_contiguous()
     dev = state.ids.device
@@ -347,7 +355,7 @@ def advance(X, G, Qv, state: SearchState, delta_expansions: int,
                   state.cache_id, state.cache_d, state.bound, int(state.exclusive),
                   int(state.stall_patience), float(state.crowd_frac),
                   active if active is not None else empty_i,
-                  cd, al, cm, float(mg), int(bool(two_phase)), float(mi), int(OCC_MODE))
+                  cd, al, cm, float(mg), int(bool(two_phase)), float(mi), int(OCC_MODE), int(pack))
     return state
 
 
@@ -436,8 +444,40 @@ def _merge_branches_tensor(ids: torch.Tensor, dist: torch.Tensor, k: int):
     return best_i.to(torch.int32), best_d
 
 
+# V-pack: branches of one query per CTA when `search` is not told otherwise. Measured on
+# DBpedia (Phi graph, D = 64, V = 16, L = 24, eps = 0.05, 400 queries): pack 2 -5% full
+# evaluations and -17% code evaluations at equal recall, pack 4 -8% / -19%.
+PACK_DEFAULT = 2
+
+
+def pack_ok(X, G, policy=POLICY_BEST, stall_patience=0, crowd_frac=0.0, codes=None, two_phase=False):
+    """Whether the V-pack kernel serves this configuration (else pack must be 1)."""
+    cinit = codes[4] if codes is not None and len(codes) > 4 else -1.0
+    return bool(two_phase and codes is not None and G.shape[1] <= 64 and policy == POLICY_BEST
+                and stall_patience == 0 and crowd_frac <= 0.0 and cinit < 0 and X.shape[1] % 4 == 0)
+
+
+def pair_list(state: SearchState, pack: int):
+    """The live branches grouped `pack` to a CTA, each group from one query, -1 padded.
+
+    Re-drawn between chunks, so a branch whose partners have stopped is re-paired with
+    another live branch of its query instead of stepping alongside idle slots. None when
+    nothing is alive."""
+    J = state.ids.shape[1]
+    alive = ((state.exhausted == 0) & (state.expansions < state.B)).reshape(-1).nonzero().squeeze(1)
+    if alive.numel() == 0:
+        return None
+    qq = alive // J
+    rank = torch.arange(alive.numel(), device=alive.device) - torch.searchsorted(qq, qq)
+    key = qq * ((J + pack - 1) // pack + 1) + rank // pack
+    _, blk = torch.unique_consecutive(key, return_inverse=True)
+    out = torch.full(((int(blk.max()) + 1) * pack,), -1, dtype=torch.int32, device=alive.device)
+    out[blk * pack + rank % pack] = alive.to(torch.int32)
+    return out
+
+
 def advance_chunked(X, G, Qv, state: SearchState, total: int, chunk: int,
-                    codes=None, two_phase=False) -> int:
+                    codes=None, two_phase=False, pack=1) -> int:
     """Advance in chunks, re-forming the grid over the branches still running.
 
     Returns the number of kernel launches. A branch is done when it reports no
@@ -447,13 +487,18 @@ def advance_chunked(X, G, Qv, state: SearchState, total: int, chunk: int,
     """
     launches, spent = 0, 0
     while spent < total:
-        alive = ((state.exhausted == 0) &
-                 (state.expansions < state.B)).reshape(-1).nonzero().squeeze(1)
-        if alive.numel() == 0:
-            break
+        if pack > 1:
+            act = pair_list(state, pack)
+            if act is None:
+                break
+        else:
+            alive = ((state.exhausted == 0) &
+                     (state.expansions < state.B)).reshape(-1).nonzero().squeeze(1)
+            if alive.numel() == 0:
+                break
+            act = alive.to(torch.int32).contiguous()
         step = min(chunk, total - spent)
-        advance(X, G, Qv, state, step, active=alive.to(torch.int32).contiguous(),
-                codes=codes, two_phase=two_phase)
+        advance(X, G, Qv, state, step, active=act, codes=codes, two_phase=two_phase, pack=pack)
         spent += step
         launches += 1
     return launches
@@ -462,8 +507,12 @@ def advance_chunked(X, G, Qv, state: SearchState, total: int, chunk: int,
 def search(X, G, Qv, seeds, k=10, L=16, B=16, metric=METRIC_IP, team_size=32,
            policy=POLICY_BEST, stop_eps=-1.0, shared_cache=False,
            shared_bound=False, exclusive=False, stall_patience=0, crowd_frac=0.0,
-           elide_visited=False, chunk=0, codes=None, two_phase=False):
-    """init -> advance(budget) -> per-branch best-k -> merged top-k. One shot."""
+           elide_visited=False, chunk=0, codes=None, two_phase=False, pack=None):
+    """init -> advance(budget) -> per-branch best-k -> merged top-k. One shot.
+
+    pack=None picks PACK_DEFAULT where the V-pack kernel applies (see `pack_ok`), else 1."""
+    if pack is None:
+        pack = PACK_DEFAULT if pack_ok(X, G, policy, stall_patience, crowd_frac, codes, two_phase) else 1
     st = init_states(X, Qv, seeds, L=L, B=B, D=G.shape[1],
                      metric=metric, team_size=team_size, policy=policy,
                      stop_eps=stop_eps, kstop=k, shared_cache=shared_cache,
@@ -471,9 +520,9 @@ def search(X, G, Qv, seeds, k=10, L=16, B=16, metric=METRIC_IP, team_size=32,
                      stall_patience=stall_patience, crowd_frac=crowd_frac,
                      elide_visited=elide_visited)
     if chunk:
-        advance_chunked(X, G, Qv, st, B, chunk, codes=codes, two_phase=two_phase)
+        advance_chunked(X, G, Qv, st, B, chunk, codes=codes, two_phase=two_phase, pack=pack)
     else:
-        advance(X, G, Qv, st, B, codes=codes, two_phase=two_phase)
+        advance(X, G, Qv, st, B, codes=codes, two_phase=two_phase, pack=pack)
     if _OVERFLOW_GUARD:
         st.check()
     bi, bd = branch_topk(st, k)
