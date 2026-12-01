@@ -47,15 +47,20 @@ def ext():
     global _EXT
     if _EXT is None:
         from torch.utils.cpp_extension import load
-        # Blackwell RTX PRO 6000 is sm_120; naming it keeps the build off the
-        # "compile for every arch torch knows" path.
-        os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
+        # Build for the GPU that is here, unless TORCH_CUDA_ARCH_LIST says
+        # otherwise. Naming one arch keeps the build off the "every arch torch
+        # knows" path; the arch is part of the cache name so that two GPUs
+        # sharing a cache directory never pick up each other's binary.
+        if "TORCH_CUDA_ARCH_LIST" not in os.environ:
+            major, minor = torch.cuda.get_device_capability()
+            os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
         src = Path(__file__).parent / "csrc" / "local_search.cu"
         # SWANN_FLAGS: extra nvcc flags, e.g. "-DPIPE=0 -DTILE16_MIN=1000 -DFIX_CTR=0
         # -DADV2_MINB=0" to build with a merged feature switched off; the build
         # gets its own cache entry.
         flags = os.environ.get("SWANN_FLAGS", "").split()
         tag = "".join("_" + "".join(c for c in f if c.isalnum()) for f in flags)
+        tag += "_sm" + "".join(c for c in os.environ["TORCH_CUDA_ARCH_LIST"] if c.isalnum())
         _EXT = load(
             name="swann_local_search" + tag,
             sources=[str(src)],
@@ -68,7 +73,22 @@ def ext():
             extra_cflags=["-O3"],
             verbose=False,
         )
+        code_engine(os.environ.get("SWANN_CODE_ENGINE", "auto"))
     return _EXT
+
+
+def code_engine(name: str = "auto") -> str:
+    """Which engine scores the two-phase sign codes.
+
+    "auto"/"mma": the binary Tensor Core MMA where the GPU has one (sm_80 and
+    up; on sm_100/sm_120 ptxas emulates it with int8 MMAs), CUDA cores below.
+    "popc": CUDA cores everywhere. Both produce the same integers, so this
+    changes speed only. Also settable with SWANN_CODE_ENGINE.
+    """
+    if name not in ("auto", "mma", "popc"):
+        raise ValueError("code engine must be auto, mma or popc")
+    ext().set_code_engine(1 if name == "popc" else 0)
+    return name
 
 
 def next_pow2(x: int) -> int:

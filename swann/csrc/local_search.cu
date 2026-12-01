@@ -354,10 +354,21 @@ __device__ __forceinline__ float team_code_ip(const float* __restrict__ q,
 // must then be plane g at the same word, which is again one uint4 in a row-major
 // [plane][word] buffer. Rows are padded by 16 words so the eight rows of a quarter
 // warp land on distinct banks. Requires cwords % 16 == 0, i.e. d % 512 == 0.
+// Binary MMA exists from sm_80 (and.popc). Below that the wrappers compile to a
+// trap and score_codes never reaches them: it takes the CUDA-core engine instead.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#define SWANN_HAS_B1MMA 0
+#else
+#define SWANN_HAS_B1MMA 1
+#endif
 __device__ __forceinline__ void mma_b1(int& c0, int& c1, unsigned a, unsigned b) {
+#if SWANN_HAS_B1MMA
     asm volatile("mma.sync.aligned.m8n8k128.row.col.s32.b1.b1.s32.and.popc "
                  "{%0,%1}, {%2}, {%3}, {%0,%1};\n"
                  : "+r"(c0), "+r"(c1) : "r"(a), "r"(b));
+#else
+    __trap();
+#endif
 }
 
 // One warp scores the 8 candidates k_v[base .. base+8) (padded with k_v[base]).
@@ -440,10 +451,14 @@ __device__ __forceinline__ void warp_code_tile(const unsigned* __restrict__ plan
 // NK > 0: all 2*NK code loads issued before the MMAs (PIPE & 1); NK == 0: loop.
 __device__ __forceinline__ void mma_b1_16(int* c, unsigned a0, unsigned a1, unsigned a2, unsigned a3,
                                           unsigned b0, unsigned b1) {
+#if SWANN_HAS_B1MMA
     asm volatile("mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.and.popc "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    __trap();
+#endif
 }
 template <int NK>
 __device__ __forceinline__ void warp_code_tile16(const unsigned* __restrict__ planes, int pstride,
@@ -492,6 +507,31 @@ __device__ __forceinline__ void warp_code_tile16(const unsigned* __restrict__ pl
     }
 }
 
+// The same integers on CUDA cores: lane (g, t) takes candidate g and words
+// t, t+4, ...; per word and plane one AND and one POPC. Used below sm_80, where
+// there is no binary MMA, and wherever SWANN_CODE_ENGINE=popc asks for it (on
+// sm_100/sm_120 the b1 MMA is emulated by ptxas with int8 MMAs). The values are
+// the MMA's exactly, so the switch changes speed and never results.
+__device__ int d_code_engine = 0;            // 0 = MMA where the part has it, 1 = CUDA cores
+__device__ __forceinline__ void warp_code_popc(const unsigned* __restrict__ planes, int pstride,
+                                               const int* __restrict__ codes, int cwords,
+                                               const int* k_v, int base, int n,
+                                               int* k_S, int* k_pc, int lane) {
+    const int g = lane >> 2, t = lane & 3;
+    const int v = (base + g < n) ? k_v[base + g] : k_v[base];
+    const unsigned* cw = reinterpret_cast<const unsigned*>(codes + (size_t)v * cwords);
+    int S = 0, pc = 0;
+    for (int w = t; w < cwords; w += 4) {
+        const unsigned b = __ldg(cw + w);
+        pc += __popc(b);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) S += __popc(planes[j * pstride + w] & b) << j;
+    }
+    S += __shfl_xor_sync(0xffffffffu, S, 1);   pc += __shfl_xor_sync(0xffffffffu, pc, 1);
+    S += __shfl_xor_sync(0xffffffffu, S, 2);   pc += __shfl_xor_sync(0xffffffffu, pc, 2);
+    if (t == 0 && base + g < n) { k_S[base + g] = S; k_pc[base + g] = pc; }
+}
+
 // Score the nc fresh candidates k_v[0..nc) of one expansion, whole block. The
 // tile shape and the load schedule change only how the integers are computed,
 // never their values.
@@ -499,6 +539,11 @@ __device__ __forceinline__ void score_codes(const unsigned* __restrict__ planes,
                                             const int* __restrict__ codes, int cwords,
                                             const int* k_v, int nc, int* k_S, int* k_pc, int tid) {
     const int wid = tid >> 5, l32 = tid & 31;
+    if (!SWANN_HAS_B1MMA || d_code_engine == 1) {
+        for (int base = wid * 8; base < nc; base += BLOCK / 32 * 8)
+            warp_code_popc(planes, pstride, codes, cwords, k_v, base, nc, k_S, k_pc, l32);
+        return;
+    }
 #if TILE16_MIN <= MAXD
     if (nc >= TILE16_MIN && cwords <= PIPE_MAXCW) {
         for (int base = wid * 16; base < nc; base += BLOCK / 32 * 16) {
@@ -1498,9 +1543,15 @@ std::vector<at::Tensor> merge_branches(at::Tensor bids, at::Tensor bdist, int64_
 }
 
 
+static void set_code_engine(int64_t e) {
+    const int v = (int)e;
+    C10_CUDA_CHECK(cudaMemcpyToSymbol(d_code_engine, &v, sizeof(int)));
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     mod.def("init_states", &init_states, "initialise per-branch search states");
     mod.def("advance",     &advance,     "advance each branch by delta expansions");
+    mod.def("set_code_engine", &set_code_engine, "two-phase code estimate: 0 = binary MMA where available, 1 = CUDA-core popc");
     mod.def("merge_branches", &merge_branches,
             "dedup by id and take the k nearest, one block per query");
 }
