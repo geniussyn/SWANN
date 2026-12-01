@@ -24,9 +24,9 @@ size either.
 import argparse, json, time
 from pathlib import Path
 import numpy as np, torch, sys
-sys.path.insert(0, "/root/gpuann")
-from gpuann import engine, select_a
-from gpuann.pools import load_pool
+sys.path.insert(0, "/root/swann")
+from swann import engine, select_a
+from swann.pools import load_pool
 
 
 def bench(fn, repeats=4):
@@ -41,7 +41,7 @@ def bench(fn, repeats=4):
 
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
 ap.add_argument("--graph", default="G_ptf32.npy")
 ap.add_argument("--L", type=int, default=16)
 ap.add_argument("--V", type=int, default=32)

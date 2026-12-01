@@ -22,7 +22,7 @@ from build_graph import knn_candidates, robust_prune, add_reverse   # noqa: E402
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/glove-100"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/glove-100"))
     ap.add_argument("--pool", default="random128k")
     ap.add_argument("--deg", type=int, default=32)
     ap.add_argument("--cand", type=int, default=64)

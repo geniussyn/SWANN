@@ -6,13 +6,13 @@ this repository's state. The device name goes in the output because build time
 is the number in this paper that depends most on which GPU ran it, and a figure
 drawn from several machines must be able to say so.
 
-    python bench/build_time.py --data /dev/shm/gpuann/gist-960 \
+    python bench/build_time.py --data /dev/shm/swann/gist-960 \
         --corpus GIST --out results/buildtime/gist.json
 
 Methods it can time, and what it needs for each:
     SWANN       offline/build_graph.py in this repository
     CAGRA, IVF-FLAT, IVF-PQ   the cuVS python package (PYTHONPATH=/opt/cuvsenv)
-    IVF-RaBitQ  the torch extension in gpuann/csrc
+    IVF-RaBitQ  the torch extension in swann/csrc
 Anything unavailable is skipped and recorded as such rather than omitted
 silently, so a gap in the figure is a gap in the measurement and not a guess.
 """

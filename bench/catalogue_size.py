@@ -35,9 +35,9 @@ of 22.0 / 28.7 / 34.4 / 35.2 -- so brute force wins by 2.7x at 125K, 1.8x at
 import argparse, json, time
 from pathlib import Path
 import numpy as np, torch, sys
-sys.path.insert(0, "/root/gpuann")
-from gpuann import engine, select_a
-from gpuann.pools import load_pool
+sys.path.insert(0, "/root/swann")
+from swann import engine, select_a
+from swann.pools import load_pool
 
 
 def recall_at_k(got, gt):
@@ -67,7 +67,7 @@ def time_at(front, rc):
 ap = argparse.ArgumentParser()
 ap.add_argument("--corpora", nargs="+",
                 default=["ms-125k", "ms-250k", "ms-500k", "msmarco-1m"])
-ap.add_argument("--root", type=Path, default=Path("/dev/shm/gpuann"))
+ap.add_argument("--root", type=Path, default=Path("/dev/shm/swann"))
 ap.add_argument("--Ps", type=int, nargs="+",
                 default=[512, 1024, 2048, 4096, 8192, 16384, 32768, 65536])
 ap.add_argument("--epss", type=float, nargs="+", default=[0.05, 0.10, 0.15, 0.22, 0.32])

@@ -6,12 +6,12 @@
 # been run first. On a machine where cuVS lives in its own tree, export its path
 # before running:
 #
-#     CUVS_PY=/opt/cuvsenv bash bench/run_build_time.sh /dev/shm/gpuann
+#     CUVS_PY=/opt/cuvsenv bash bench/run_build_time.sh /dev/shm/swann
 #
 # The device name is recorded in every JSON, so results measured on different
 # machines stay distinguishable when they are drawn together.
 set -u
-ROOT="${1:-/dev/shm/gpuann}"
+ROOT="${1:-/dev/shm/swann}"
 OUT="${OUT:-results/buildtime}"
 CUVS_PY="${CUVS_PY:-/opt/cuvsenv}"
 mkdir -p "$OUT"

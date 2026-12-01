@@ -138,7 +138,7 @@ PLACERS = dict(random=place_random, metis=place_metis, kmeans=place_kmeans,
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m-100k"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m-100k"))
     ap.add_argument("--P", type=int, default=512)
     ap.add_argument("--R", type=int, default=128)
     ap.add_argument("--seed", type=int, default=0)

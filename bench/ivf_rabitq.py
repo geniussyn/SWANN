@@ -20,8 +20,8 @@ import torch
 def ext():
     from torch.utils.cpp_extension import load
     os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
-    src = Path(__file__).resolve().parent.parent / "gpuann" / "csrc" / "rabitq.cu"
-    return load(name="gpuann_rabitq", sources=[str(src)],
+    src = Path(__file__).resolve().parent.parent / "swann" / "csrc" / "rabitq.cu"
+    return load(name="swann_rabitq", sources=[str(src)],
                 extra_cuda_cflags=["-O3"], extra_cflags=["-O3"], verbose=False)
 
 
@@ -59,7 +59,7 @@ def gather_candidates(lists, order, starts, counts, budget):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m-100k"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m-100k"))
     ap.add_argument("--index", default="rabitq")
     ap.add_argument("--split", default="test")
     ap.add_argument("--k", type=int, default=10)

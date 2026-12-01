@@ -21,7 +21,7 @@ import torch
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
     ap.add_argument("--graph", default="G_d64.npy")
     ap.add_argument("--split", default="test")
     ap.add_argument("--k", type=int, default=10)

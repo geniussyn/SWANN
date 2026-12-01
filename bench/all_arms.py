@@ -54,7 +54,7 @@ import torch
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gpuann import engine, select_a                                 # noqa: E402
+from swann import engine, select_a                                 # noqa: E402
 
 
 def recall_at_k(got, gt):
@@ -82,7 +82,7 @@ def time_at(front, rc):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
     ap.add_argument("--graph", default="G_ptf32.npy")
     ap.add_argument("--split", default="val")
     ap.add_argument("--nq", type=int, default=2000)

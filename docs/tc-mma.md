@@ -12,7 +12,7 @@ Two variants were built.
 
 ## 2. Variant A: 4-bit traversal on int4 MMA (the one to put in the paper)
 
-Code: branch `tc-mma` (on top of `dev-gpuann`), file `gpuann/csrc/local_search.cu`: `mma_u4`/`tc4_tile` (int4 form), `mma_u8`/`tc8_tile` (int8 form), the `if (TC)` block in `advance_kernel`. Python toggle: `engine.ext().set_tc4(mode)` with 1 = int4 MMA, 2 = int8 MMA (use 2 on Blackwell). Benchmark: `bench/tc4_bench.py`.
+Code: `swann/csrc/local_search.cu`: `mma_u4`/`tc4_tile` (int4 form), `mma_u8`/`tc8_tile` (int8 form), the `if (TC || TP2)` block in `advance_body`. Python: `swann.tensor_cores("auto"|"int4"|"int8"|"off")` (auto: int4 on sm_80-89, int8 from sm_90). Benchmark: `bench/tc4_bench.py`.
 
 **Algebra.** Stored codes are the paper's nib4 format: rotated vector, 16 levels, offset-binary n ∈ {0..15} representing n − 8, per-vector scale sc. The query (rotated, fp32) is quantised once per launch to 12 bits:
 
@@ -164,7 +164,7 @@ ALU operations.
 | B200, RTX 50x0 / PRO 6000 (sm_100/120) | emul. | native | emul. | int8 | binary MMA (emul.); `SWANN_CODE_ENGINE=popc` to compare |
 
 Controls:
-- 4-bit path: `gpuann.engine.tensor_cores("auto"|"int4"|"int8"|"off")` or `GPUANN_TC4`. In `auto` mode the path falls back to CUDA cores without an error when the corpus does not fit (d % 128 != 0, L2 metric, or a sign-code filter); an explicitly requested mode raises an error instead.
+- 4-bit path: `swann.engine.tensor_cores("auto"|"int4"|"int8"|"off")` or `SWANN_TC4`. In `auto` mode the path falls back to CUDA cores without an error when the corpus does not fit (d % 128 != 0, L2 metric, or a sign-code filter); an explicitly requested mode raises an error instead.
 - fp16 filter: `swann._engine.code_engine("auto"|"mma"|"popc")` or `SWANN_CODE_ENGINE`.
 
 Every engine computes the same integers, so changing the engine changes speed only, never results. Checked on an A100:
@@ -198,7 +198,7 @@ The cost of scoring one candidate during an expansion is the bytes read plus the
 
 ## 3. Variant B: fp16 traversal with a Tensor Core prefilter (supporting result)
 
-Code: `swann` main-line kernel, branch `tc-two-phase` (on top of `main`): `warp_code_tile`, `advance2_kernel`, `team_dist_ahead`. Not yet ported to `gpuann`.
+Code: `swann/csrc/local_search.cu`: `code_tile_mma` / `code_tile_popc` and the `TP2` branch of the expansion; on by default for fp32/fp16 corpora with sign codes (`swann.Index(storage="fp16")` builds them). The measurements in this section were taken on the earlier kernel (branch `tc-two-phase`), which also had the PIPE load-ahead and 16-wide tiles; the port keeps the two-phase structure, the binary-MMA and popc engines, `cinit`, and the 64-register Tensor Core instantiation, which carried most of the gain.
 
 **How it works:**
 - **Codes:** a 1-bit sign code of (x − μ) is kept beside the fp16 corpus.

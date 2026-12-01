@@ -118,7 +118,7 @@ def components_from_adj(adj):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m-100k"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m-100k"))
     ap.add_argument("--k", type=int, default=10)
     ap.add_argument("--degrees", type=int, nargs="+", default=[16, 32, 48, 64, 96, 128, 192, 256])
     ap.add_argument("--nq", type=int, default=20000, help="pseudo-queries (corpus rows) to use")

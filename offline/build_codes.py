@@ -94,7 +94,7 @@ def pack_signs(Xg, mu, chunk=16384):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
     ap.add_argument("--kind", default=None, choices=["1bit", "int8"],
                     help="default: 1bit for a normalised inner-product corpus, "
                          "int8 otherwise, which is what the measurements support")

@@ -26,7 +26,7 @@ from pylibraft.common import device_ndarray
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m-100k"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m-100k"))
     ap.add_argument("--deg", type=int, default=64)
     ap.add_argument("--intermediate", type=int, default=128)
     ap.add_argument("--metric", default="inner_product")

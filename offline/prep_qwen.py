@@ -17,12 +17,12 @@ from prep_data import exact_topk, knn_graph        # noqa: E402
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--src", type=Path, default=Path("/workspace/gpuann-data/qwen"))
+    ap.add_argument("--src", type=Path, default=Path("/workspace/swann-data/qwen"))
     ap.add_argument("--dims", type=int, nargs="+", default=[4096, 2560, 1024])
     ap.add_argument("--k", type=int, default=10)
     ap.add_argument("--deg", type=int, default=64)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--out", type=Path, default=Path("/dev/shm/gpuann"))
+    ap.add_argument("--out", type=Path, default=Path("/dev/shm/swann"))
     a = ap.parse_args()
 
     src_man = json.loads((a.src / "manifest.json").read_text())

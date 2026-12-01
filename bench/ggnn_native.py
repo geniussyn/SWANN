@@ -38,7 +38,7 @@ def per_query_recall(got, gt):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m-100k"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m-100k"))
     ap.add_argument("--split", default="test")
     ap.add_argument("--k", type=int, default=10)
     ap.add_argument("--k-build", type=int, default=24,

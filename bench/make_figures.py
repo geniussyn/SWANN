@@ -12,19 +12,19 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # corpus key -> (panel title, data dir, swann results glob, cagra tag)
 CORPORA = [
-    ("msmarco", "MS MARCO 1M (d=1024)", "/dev/shm/gpuann/msmarco-1m",
+    ("msmarco", "MS MARCO 1M (d=1024)", "/dev/shm/swann/msmarco-1m",
      "results/sweep1m/*.json", "m1m"),
-    ("fever",   "FEVER 1M (d=1024)",    "/dev/shm/gpuann/fever-1m",
+    ("fever",   "FEVER 1M (d=1024)",    "/dev/shm/swann/fever-1m",
      "results/sweepfever/*.json", "fever1m"),
-    ("glove",   "GloVe 1.18M (d=100)",  "/dev/shm/gpuann/glove-100",
+    ("glove",   "GloVe 1.18M (d=100)",  "/dev/shm/swann/glove-100",
      "results/sweepglove/*.json", "glove1m"),
-    ("gist",    "GIST 1M (d=960)",      "/dev/shm/gpuann/gist-960",
+    ("gist",    "GIST 1M (d=960)",      "/dev/shm/swann/gist-960",
      "results/sweepgist/*.json", "gist1m"),
-    ("qwen4096", "Qwen 100K (d=4096)",  "/dev/shm/gpuann/qwen-4096",
+    ("qwen4096", "Qwen 100K (d=4096)",  "/dev/shm/swann/qwen-4096",
      "results/sweepqwen4096/*.json", "qwen4096"),
-    ("qwen2560", "Qwen 100K (d=2560)",  "/dev/shm/gpuann/qwen-2560",
+    ("qwen2560", "Qwen 100K (d=2560)",  "/dev/shm/swann/qwen-2560",
      "results/sweepqwen2560/*.json", "qwen2560"),
-    ("qwen1024", "Qwen 100K (d=1024)",  "/dev/shm/gpuann/qwen-1024",
+    ("qwen1024", "Qwen 100K (d=1024)",  "/dev/shm/swann/qwen-1024",
      "results/sweepqwen1024/*.json", "qwen1024"),
 ]
 

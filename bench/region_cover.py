@@ -38,7 +38,7 @@ def kmeans(Xg, R, iters=25, seed=0):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
     ap.add_argument("--split", default="test")
     ap.add_argument("--k", type=int, default=10)
     ap.add_argument("--R", type=int, nargs="+", default=[256, 1024, 4096],

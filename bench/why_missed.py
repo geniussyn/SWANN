@@ -24,14 +24,14 @@ import torch
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gpuann import engine                                           # noqa: E402
-from gpuann.pools import load_pool                                  # noqa: E402
+from swann import engine                                           # noqa: E402
+from swann.pools import load_pool                                  # noqa: E402
 from bench.entry_arms import Arms                                   # noqa: E402
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
     ap.add_argument("--graph", default="G_d64.npy")
     ap.add_argument("--split", default="test")
     ap.add_argument("--k", type=int, default=10)

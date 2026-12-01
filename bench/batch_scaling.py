@@ -20,7 +20,7 @@ import numpy as np
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
     ap.add_argument("--graph", default="G_d64.npy")
     ap.add_argument("--k", type=int, default=10)
     ap.add_argument("--batches", type=int, nargs="+",
@@ -38,8 +38,8 @@ def main():
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     import torch
-    from gpuann import engine, select_a
-    from gpuann.pools import load_pool
+    from swann import engine, select_a
+    from swann.pools import load_pool
 
     man = json.loads((a.data / "manifest.json").read_text())
     ip = man["metric"].startswith("ip")

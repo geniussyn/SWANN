@@ -57,8 +57,8 @@ def main():
     a = ap.parse_args()
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from gpuann import engine, select_a
-    from gpuann.pools import load_pool
+    from swann import engine, select_a
+    from swann.pools import load_pool
 
     man = json.loads((a.data / "manifest.json").read_text())
     ip = man["metric"].startswith("ip")

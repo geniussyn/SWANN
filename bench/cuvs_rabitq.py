@@ -72,9 +72,9 @@ def ext():
         if f.exists():
             ctypes.CDLL(str(f), mode=ctypes.RTLD_GLOBAL)
 
-    src = Path(__file__).resolve().parent.parent / "gpuann" / "csrc" / "cuvs_rabitq.cu"
+    src = Path(__file__).resolve().parent.parent / "swann" / "csrc" / "cuvs_rabitq.cu"
     ld = [f"-L{libs[0]}", "-lcuvs"] + [f"-Wl,-rpath,{d}" for d in libs]
-    return load(name="gpuann_cuvs_rabitq", sources=[str(src)],
+    return load(name="swann_cuvs_rabitq", sources=[str(src)],
                 extra_include_paths=inc,
                 extra_cflags=["-O3", "-std=c++20"],
                 extra_cuda_cflags=["-O3", "-std=c++20",
@@ -86,7 +86,7 @@ def ext():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
     ap.add_argument("--split", default="test")
     ap.add_argument("--k", type=int, default=10)
     ap.add_argument("--lists", type=int, default=4096)

@@ -105,7 +105,7 @@ def report(mask, R, name):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m-100k"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m-100k"))
     ap.add_argument("--pool", default="metis")
     ap.add_argument("--R", type=int, default=128)
     ap.add_argument("--h", type=int, default=2)

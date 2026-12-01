@@ -14,8 +14,8 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gpuann import engine, select_a                                  # noqa: E402
-from gpuann.pools import load_pool                                   # noqa: E402
+from swann import engine, select_a                                  # noqa: E402
+from swann.pools import load_pool                                   # noqa: E402
 
 
 def timed(fn, reps=3):
@@ -32,7 +32,7 @@ def timed(fn, reps=3):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
     ap.add_argument("--graph", default="G_d64.npy")
     ap.add_argument("--k", type=int, default=10)
     ap.add_argument("--V", type=int, default=32)

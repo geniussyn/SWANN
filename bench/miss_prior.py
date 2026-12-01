@@ -18,8 +18,8 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gpuann import engine, select_a                                  # noqa: E402
-from gpuann.pools import load_pool                                   # noqa: E402
+from swann import engine, select_a                                  # noqa: E402
+from swann.pools import load_pool                                   # noqa: E402
 
 
 def misses(X, G, Q, gt, pt, Vp, V, k, L, Bx, metric, team, eps, ip):
@@ -36,7 +36,7 @@ def misses(X, G, Q, gt, pt, Vp, V, k, L, Bx, metric, team, eps, ip):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
     ap.add_argument("--graph", default="G_d64.npy")
     ap.add_argument("--fit", default="val")
     ap.add_argument("--test", default="test")

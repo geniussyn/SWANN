@@ -20,7 +20,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gpuann import engine                                            # noqa: E402
+from swann import engine                                            # noqa: E402
 
 
 def basins(X, G, q, ip=True, chunk=200_000):
@@ -53,7 +53,7 @@ def basins(X, G, q, ip=True, chunk=200_000):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
     ap.add_argument("--graph", default="G_d64.npy")
     ap.add_argument("--qid", default="1030451")
     ap.add_argument("--k", type=int, default=10)

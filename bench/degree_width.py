@@ -25,7 +25,7 @@ so at 1.5x over-width `deg` recovers 2.3 of the 3.0 points and leaves 0.7, and a
 2x it recovers 6.4 of 14.9. The real graphs are at 1.5x, which is why the gain on
 them is about 1%: the padding tax was mostly never the bounds.
 
-    python bench/degree_width.py --data /dev/shm/gpuann/glove-100 \
+    python bench/degree_width.py --data /dev/shm/swann/glove-100 \
         --graph G_cagra_d64.npy --strides 64 96 128
 """
 import argparse, json, time
@@ -36,8 +36,8 @@ import torch
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gpuann import engine, select_a                                 # noqa: E402
-from gpuann.pools import load_pool                                  # noqa: E402
+from swann import engine, select_a                                 # noqa: E402
+from swann.pools import load_pool                                  # noqa: E402
 
 
 def recall_at_k(got, gt):
@@ -48,7 +48,7 @@ def recall_at_k(got, gt):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/glove-100"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/glove-100"))
     ap.add_argument("--graph", default="G_d64.npy")
     ap.add_argument("--strides", type=int, nargs="+", default=[0],
                     help="widths to store the graph at; 0 means its own width. A "

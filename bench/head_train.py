@@ -49,8 +49,8 @@ import torch
 import torch.nn as nn
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gpuann import engine, select_a                                  # noqa: E402
-from gpuann.pools import load_pool                                   # noqa: E402
+from swann import engine, select_a                                  # noqa: E402
+from swann.pools import load_pool                                   # noqa: E402
 from bench.basin_coverage import climb                               # noqa: E402
 
 
@@ -131,8 +131,8 @@ def allocate(out, pres, Vp, V, thresh):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
-    ap.add_argument("--cache", type=Path, default=Path("/dev/shm/gpuann/head"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
+    ap.add_argument("--cache", type=Path, default=Path("/dev/shm/swann/head"))
     ap.add_argument("--trainq", type=Path,
                     default=Path("/workspace/SYN/emb/"
                                  "msmarco-1m-trainpool__vanilla_queries.npy"))

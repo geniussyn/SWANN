@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-DEFAULT_OUT = Path(os.environ.get("GPUANN_DATA", "/dev/shm/gpuann"))
+DEFAULT_OUT = Path(os.environ.get("SWANN_DATA", "/dev/shm/swann"))
 SYN_EMB = Path(os.environ.get("SYN_EMB_DIR", "/workspace/SYN/emb"))
 
 

@@ -13,7 +13,7 @@ quantiser, which was measured at -0.0061 recall and rejected: the flat one
 spends its extra bits at the vector's dynamic range, the residual one at the
 error's.
 
-    python bench/rescore_residual.py --data /dev/shm/gpuann/msmarco-1m
+    python bench/rescore_residual.py --data /dev/shm/swann/msmarco-1m
 """
 import argparse, json, sys, time
 from pathlib import Path
@@ -22,7 +22,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gpuann import engine, select_a                                 # noqa: E402
+from swann import engine, select_a                                 # noqa: E402
 
 
 def unpack(packed, scale, bits):
@@ -55,7 +55,7 @@ def best_clip(V, bits, grid=(0.6, 0.8, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0)):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
     ap.add_argument("--graph", default="G_ptf32.npy")
     ap.add_argument("--nq", type=int, default=2000)
     ap.add_argument("--split", default="val")

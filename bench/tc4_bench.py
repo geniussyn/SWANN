@@ -1,6 +1,6 @@
-"""gpuann (dev-gpuann) 4-bit path: CUDA-core nib4 vs Tensor Core u4 MMA. MS MARCO (Cohere 1024)."""
+"""swann (dev-swann) 4-bit path: CUDA-core nib4 vs Tensor Core u4 MMA. MS MARCO (Cohere 1024)."""
 import os, sys, json, time, argparse, numpy as np, torch
-import gpuann.engine as E
+import swann.engine as E
 ap = argparse.ArgumentParser()
 ap.add_argument("--data", default="/dev/shm/swann/msmarco-1m")
 ap.add_argument("--graph", default="G_d64.npy")

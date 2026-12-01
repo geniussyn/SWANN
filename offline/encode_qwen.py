@@ -54,7 +54,7 @@ def main():
     ap.add_argument("--bs", type=int, default=64)
     ap.add_argument("--maxlen", type=int, default=256)
     ap.add_argument("--dims", type=int, nargs="+", default=[4096, 2560, 1024])
-    ap.add_argument("--out", type=Path, default=Path("/workspace/gpuann-data/qwen"))
+    ap.add_argument("--out", type=Path, default=Path("/workspace/swann-data/qwen"))
     a = ap.parse_args()
 
     os.environ.setdefault("HF_HOME", "/workspace/hf")

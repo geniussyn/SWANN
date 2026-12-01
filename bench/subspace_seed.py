@@ -27,8 +27,8 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gpuann import engine, select_a                                  # noqa: E402
-from gpuann.pools import load_pool                                   # noqa: E402
+from swann import engine, select_a                                  # noqa: E402
+from swann.pools import load_pool                                   # noqa: E402
 
 
 def pad_to(t, n):

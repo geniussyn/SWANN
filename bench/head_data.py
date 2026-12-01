@@ -7,7 +7,7 @@ queries from the same encoder (BAAI/bge-m3, cls, d=1024, revision 5617a9f6) over
 the same corpus, and none of them appear in val or test (checked by hash over the
 first 5,000).
 
-The docs there are fp16 and `/dev/shm/gpuann/msmarco-1m/X.npy` is the fp32 cast
+The docs there are fp16 and `/dev/shm/swann/msmarco-1m/X.npy` is the fp32 cast
 re-normalised -- per-row cosine >= 0.99993, max abs diff 1.7e-5 -- so the training
 queries live in the search's space once cast and re-normalised the same way. X is
 the authority, as everywhere else in this tree.
@@ -41,14 +41,14 @@ def exact_topk(X, Q, k, chunk=512):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
     ap.add_argument("--queries", type=Path,
                     default=Path("/workspace/SYN/emb/"
                                  "msmarco-1m-trainpool__vanilla_queries.npy"))
     ap.add_argument("--graph", default="G_d64.npy")
     ap.add_argument("--k", type=int, default=10)
     ap.add_argument("--nq", type=int, default=0, help="0 = all")
-    ap.add_argument("--out", type=Path, default=Path("/dev/shm/gpuann/head"))
+    ap.add_argument("--out", type=Path, default=Path("/dev/shm/swann/head"))
     a = ap.parse_args()
 
     man = json.loads((a.data / "manifest.json").read_text())

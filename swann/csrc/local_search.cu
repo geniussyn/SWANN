@@ -1,0 +1,2212 @@
+// Common local-search engine for multi-entry graph ANN (stage 1 of the design).
+//
+// One CTA per (query, branch). Each branch owns an independent best-L queue, an
+// independent open-addressing visited table, and its own counters. The queue is
+// kept sorted ascending by the total order (distance, id), and the `expanded`
+// flag travels with its entry through every merge. A branch stops when its
+// expansion budget is spent or when no retained candidate is left unexpanded --
+// never merely because a round failed to change the queue.
+//
+// All state lives in caller-owned tensors, so `advance` is resumable: running
+// delta=a then delta=b must equal running delta=a+b from the same init. That
+// equality is what stage 2's probe/resume depends on, and it is a test here.
+//
+// A branch may be seeded with V entries rather than one. They share the queue,
+// the visited table and the budget -- which is the point: independent branches
+// re-evaluate each other's nodes and each gets a budget too small to go deep,
+// and measurement says that costs more than the extra entries are worth. Each
+// queue entry carries the lineage of the seed it descends from, so expansion
+// can be taken in turn across lineages (POLICY_ROUND_ROBIN) instead of always
+// going to the globally nearest candidate (POLICY_BEST). Taking turns is what
+// stops the nearest seed's basin from starving the others, which is the whole
+// reason for having several.
+
+#include <torch/extension.h>
+#include <vector>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_fp16.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <float.h>
+#include <type_traits>
+
+#define BLOCK   128
+#define MAXL    512   // L, the queue width, may not exceed this
+#define MAXD    128   // D, the graph out-degree, may not exceed this (== BLOCK)
+#define NCTR   11     // [0] expansions, [1] distance evals, [2] hash failures,
+                      // [3] exhausted, [4] cache hits, [5] cache slots claimed,
+                      // [6] stopped because the k-th best stopped moving,
+                      // [7] lineages retired for expanding into covered ground,
+                      // [8] candidates that beat the queue's worst (effective
+                      //     fan-out: how much of an adjacency list can matter),
+                      // [9] expansions those were counted over
+                      // [10] candidates a code estimate skipped (was [3], which the
+                      //      exhausted flag overwrote)
+#define CPROBE  32    // bounded probe into the shared cache; a miss just recomputes
+
+// H == 1 means the per-branch visited table is switched off. In exclusive mode
+// the per-query cache already refuses a node that anyone -- including this
+// branch -- has claimed, so the second table is redundant there, and dropping it
+// removes one random global probe per candidate and the H ints per branch that
+// have to be cleared before every search (22 GB a batch at V=384). What it gives
+// up is the guarantee: a cache probe that runs out of room returns -1 and the
+// node is computed and queued again, so a branch's queue can hold a duplicate.
+// Measured equivalence is the thing to check, not assumed.
+//
+// Exclusive mode: the per-query cache doubles as a claim. A node another branch
+// has already taken is skipped outright rather than entered with its cached
+// distance, so branches cannot retread each other's ground and are pushed into
+// territory nobody has. Measured reason: among a query's 64 nearest candidate
+// entries, 94% of pairs end up recovering overlapping fragments -- the entries
+// funnel into one basin, so diversity has to come from the trajectories rather
+// than from where they start.
+static const int POLICY_BEST = 0;          // always the nearest unexpanded candidate
+static const int POLICY_ROUND_ROBIN = 1;   // nearest unexpanded of lineage (step % V)
+
+// Stopping. A lineage is retired when its own best unexpanded candidate lies
+// beyond (1 + stop_eps) times the current k-th best distance: nothing it can
+// still reach will beat the answer, so its turns are waste. The slack is what
+// keeps a lineage that is *travelling* -- crossing worse ground on its way to a
+// fragment it has not reached yet -- from being retired on arrival's doorstep,
+// and measurement is what sets it: at eps=0.25 the recall is the same as running
+// the queue to exhaustion. A negative stop_eps disables the rule entirely.
+#define NO_EARLY_STOP (-1.0f)
+
+// The bound is the best k-th distance any of this query's CTAs has reached. Every
+// branch tests its own frontier against it rather than against its own queue, so
+// a branch that landed somewhere the answer has already passed stops at once
+// instead of mining a region that cannot contribute. Distances are non-negative,
+// so their bit patterns order the same way as the floats and a plain integer
+// atomicMin is a float atomicMin.
+__device__ __forceinline__ void bound_min(float* bound, float v) {
+    atomicMin((int*)bound, __float_as_int(v));
+}
+
+static const int METRIC_IP = 0;   // distance = 1 - dot, for L2-normalised vectors
+static const int METRIC_L2 = 1;   // distance = ||q - x||^2
+
+// Total order on (distance, id). Ids are unique, so this is a strict total order
+// and every tie-break is reproducible on CPU.
+__device__ __forceinline__ bool lt(float da, int ia, float db, int ib) {
+    return (da < db) || (da == db && ia < ib);
+}
+
+// Open addressing, linear probing, slot holds id+1 (0 = empty).
+// Returns 1 if this call was the one that inserted the key.
+// A full table is reported through `fail` and never silently swallowed.
+__device__ __forceinline__ int hash_insert(int* table, int H, int key, int* fail) {
+    unsigned mask = (unsigned)(H - 1);
+    unsigned pos = (2654435761u * (unsigned)key) & mask;
+    for (int probe = 0; probe < H; ++probe) {
+        int cur = table[pos];
+        if (cur == 0) {
+            int old = atomicCAS(&table[pos], 0, key + 1);
+            if (old == 0)       return 1;
+            if (old == key + 1) return 0;
+        } else if (cur == key + 1) {
+            return 0;
+        }
+        pos = (pos + 1) & mask;
+    }
+    atomicAdd(fail, 1);
+    return 0;
+}
+
+// Lanes of one team occupy a contiguous sub-warp segment. Every shuffle below
+// names exactly that segment: teams diverge from each other (a team may skip an
+// already-visited neighbour), so a full-warp mask would be a lie.
+template <int TEAM>
+__device__ __forceinline__ unsigned team_mask(int tid) {
+    if (TEAM == 32) return 0xffffffffu;
+    return (((1u << TEAM) - 1u) << (((tid % 32) / TEAM) * TEAM));
+}
+
+// The search reads one full vector per distance and does one multiply-add per
+// element, so it is bound by how many bytes a candidate costs, not by the
+// arithmetic -- measured at 1.76 TB/s on a part whose HBM is about 1.8. Storing
+// the corpus in half therefore buys close to the factor its size says it should.
+// The query stays in fp32 in shared memory and accumulation stays in fp32: only
+// the bytes crossing the bus shrink.
+// A lane loads 16 bytes at a time -- 4 floats or 8 halves -- so a 32-lane team
+// pulls 512 contiguous bytes per step. Element-at-a-time half loads move two
+// bytes per lane per instruction and leave most of the bus idle, which is the
+// difference between 1.3 and 1.8 TB/s on this part.
+// A fourth storage width: two signed 4-bit values per byte, with a per-vector
+// scale carried alongside. 16 bytes is then 32 values, so one lane's load covers
+// four times what fp32 does. The query stays fp32 and the accumulation stays
+// fp32 -- only the stored side is narrow, which is the asymmetric scoring the
+// lab's quantisation work found to be the only usable kind -- and the corpus is
+// rotated offline so a per-vector scale is not set by one outlier coordinate.
+//
+// The width is chosen for the hardware and not for the error. A nibble is two
+// per byte and 32 per 16-byte load; 3 bits would save a further 25% and needs a
+// shift-and-mask chain, and 7 bits saves 12.5% against a byte and needs the same
+// chain. What the error costs is measured in bench/stored_precision.py and is
+// recovered by rescoring the queue (section 4.7b of ARCHITECTURE.md).
+struct nib4 { unsigned char b; };      // two 4-bit values a byte
+struct nib2 { unsigned char b; };      // four 2-bit values a byte
+// BBQ's format: one sign bit per dimension, uncentred, so the score is
+// sc * <q, sign(x)> and the whole corpus costs d/8 bytes a vector. A set bit
+// is +1 and a clear one -1; decoding is one XOR into the fp32 sign bit.
+struct nib1 { unsigned char b; };      // eight 1-bit signs a byte
+
+template <typename T> struct Vec;
+template <> struct Vec<float>  { static const int N = 4; };
+template <> struct Vec<__half> { static const int N = 8; };
+// Values per lane load. Both narrow types read one 32-bit word, which is 8
+// values at 4 bits and 16 at 2. The width is a register decision and was
+// measured: nib4 at 32 values a load (16 bytes) ran 29.1 ms where 8 runs 16.6,
+// because buf[32] costs the occupancy the bytes were saving.
+template <> struct Vec<nib4>   { static const int N = 8; };
+template <> struct Vec<nib2>   { static const int N = 16; };
+template <> struct Vec<nib1>   { static const int N = 32; };
+
+// Bits per stored value, and the offset the packing adds so the exponent trick
+// below yields a signed value with one subtract.
+template <typename T> struct Narrow { static const int BITS = 0, OFF = 0; };
+template <> struct Narrow<nib4> { static const int BITS = 4, OFF = 8; };
+template <> struct Narrow<nib2> { static const int BITS = 2, OFF = 2; };
+template <> struct Narrow<nib1> { static const int BITS = 1, OFF = 0; };
+
+// Elements per row differ from bytes per row once a value is narrower than a
+// byte, so the two pointer steps are named rather than open-coded.
+template <typename T>
+__device__ __forceinline__ const T* row_ptr(const T* X, size_t v, int dim) {
+    return X + v * (size_t)dim;
+}
+template <>
+__device__ __forceinline__ const nib4* row_ptr<nib4>(const nib4* X, size_t v, int dim) {
+    return X + v * (size_t)(dim >> 1);
+}
+template <>
+__device__ __forceinline__ const nib2* row_ptr<nib2>(const nib2* X, size_t v, int dim) {
+    return X + v * (size_t)(dim >> 2);
+}
+template <>
+__device__ __forceinline__ const nib1* row_ptr<nib1>(const nib1* X, size_t v, int dim) {
+    return X + v * (size_t)(dim >> 3);
+}
+template <typename T>
+__device__ __forceinline__ const T* off_ptr(const T* p, int base) { return p + base; }
+template <>
+__device__ __forceinline__ const nib4* off_ptr<nib4>(const nib4* p, int base) {
+    return p + (base >> 1);                    // base is a multiple of 8 here
+}
+template <>
+__device__ __forceinline__ const nib2* off_ptr<nib2>(const nib2* p, int base) {
+    return p + (base >> 2);                    // base is a multiple of 16 here
+}
+template <>
+__device__ __forceinline__ const nib1* off_ptr<nib1>(const nib1* p, int base) {
+    return p + (base >> 3);                    // base is a multiple of 32 here
+}
+
+template <typename T>
+__device__ __forceinline__ void load_vec(const T* p, float* out);
+
+template <>
+__device__ __forceinline__ void load_vec<float>(const float* p, float* out) {
+    const float4 v = *reinterpret_cast<const float4*>(p);
+    out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;
+}
+
+template <>
+__device__ __forceinline__ void load_vec<__half>(const __half* p, float* out) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(p);
+    const __half2* h = reinterpret_cast<const __half2*>(&raw);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 f = __half22float2(h[i]);
+        out[2 * i] = f.x; out[2 * i + 1] = f.y;
+    }
+}
+
+// Unpacking is the whole cost of a narrow vector, so it is done with the
+// exponent trick rather than with integer arithmetic and a conversion. The fp32
+// bit pattern 0x4B400000 is 12582912.0 = 1.5 * 2^23, the value at which the
+// mantissa's last bits are the integers: OR a nibble into it and the float
+// reads 12582912 + n. One subtract of (12582912 + 8) then gives n - 8, which is
+// the signed value, with no sign-extend and no int-to-float unit.
+//
+// Four instructions a value instead of about fifteen. Measured on MS MARCO at
+// eps=0.11, the straightforward version ran 29.6 ms against fp16's 26.2 -- the
+// bytes were a quarter and the arithmetic was not -- which is the same trap the
+// sign-code filter fell into (see the stopping-rules note in ARCHITECTURE.md).
+// The straightforward version -- shift, mask, sign-extend, convert -- ran 4-bit
+// at 29.6 ms against fp16's 26.1: a quarter of the bytes and none of the
+// arithmetic, which is the trap the sign-code filter fell into as well.
+//
+// NIB_MAGIC_F is 1.5 * 2^23 exactly; `load_narrow` adds Narrow<T>::OFF to it to
+// get the bias it subtracts. Defining it with the offset already folded in and
+// then adding OFF again maps 7 to -1 and -8 to 0 -- a kernel that runs clean and
+// returns recall 0 -- so the offset belongs at the one place that knows T.
+#define NIB_MAGIC_U 0x4B400000u
+#define NIB_MAGIC_F 12582912.0f
+
+template <typename T>
+__device__ __forceinline__ void load_narrow(const T* p, float* out) {
+    constexpr int B = Narrow<T>::BITS;
+    constexpr int N = Vec<T>::N;
+    constexpr int BYTES = N * B / 8;              // what one lane load covers
+    constexpr unsigned MASK = (1u << B) - 1u;
+    const float bias = NIB_MAGIC_F + (float)Narrow<T>::OFF;
+    if (BYTES == 2) {                             // folded: BYTES is constexpr
+        const unsigned w = *reinterpret_cast<const unsigned short*>(p);
+        #pragma unroll
+        for (int i = 0; i < N; ++i)
+            out[i] = __int_as_float(NIB_MAGIC_U | ((w >> (B * i)) & MASK)) - bias;
+    } else {
+        constexpr int PER = 32 / B;
+        constexpr int W = BYTES / 4;
+        const unsigned* u = reinterpret_cast<const unsigned*>(p);
+        #pragma unroll
+        for (int j = 0; j < W; ++j) {
+            const unsigned w = u[j];
+            #pragma unroll
+            for (int i = 0; i < PER; ++i)
+                out[j * PER + i] =
+                    __int_as_float(NIB_MAGIC_U | ((w >> (B * i)) & MASK)) - bias;
+        }
+    }
+}
+
+template <>
+__device__ __forceinline__ void load_vec<nib4>(const nib4* p, float* out) {
+    load_narrow<nib4>(p, out);
+}
+
+template <>
+__device__ __forceinline__ void load_vec<nib2>(const nib2* p, float* out) {
+    load_narrow<nib2>(p, out);
+}
+
+// -1.0f is 0xBF800000; XOR-ing bit i into the sign position flips it to +1.0f
+// when the bit is set. Two integer ops a value, no conversion.
+template <>
+__device__ __forceinline__ void load_vec<nib1>(const nib1* p, float* out) {
+    const unsigned w = *reinterpret_cast<const unsigned*>(p);
+    #pragma unroll
+    for (int i = 0; i < 32; ++i)
+        out[i] = __uint_as_float(0xBF800000u ^ (((w >> i) & 1u) << 31));
+}
+
+
+// A distance belongs to a (query, node) pair, not to a branch, so when a query is
+// searched by many branches at once they should compute each one exactly once.
+// The per-branch visited table still exists and still does what it did -- keep a
+// node out of the same branch's queue twice -- but the arithmetic now goes
+// through a table shared by every branch of the query.
+//
+// Nothing about the result changes: a recomputed distance is bitwise equal to
+// the cached one, because the inputs and the reduction order are the same. So a
+// miss, a lost race or a full table costs work and never correctness, and the
+// probe is bounded for the same reason -- past CPROBE steps it is cheaper to
+// recompute than to keep looking.
+//
+// The table lives in L2: accesses are volatile so they bypass the per-SM L1,
+// which is not coherent between the CTAs sharing this query.
+// A slot carries the generation that wrote it, so a table from an earlier search
+// reads as empty without being written over. Clearing a per-query table costs
+// 8 bytes a slot -- 8.4 GB a batch at V = 128 -- and this pays one compare per
+// probe instead. Keys are node ids and use the low 24 bits; the generation runs
+// 1..127, the caller clears once when it wraps, and a zeroed table (generation
+// 0) is always stale.
+//
+// Not clearing the table removes the sentinel that used to make the race benign,
+// so the slot carries its own ready bit. A cleared table held FLT_MAX in every
+// distance, so a reader that arrived between a claim and the claimer's store
+// read FLT_MAX and computed the distance itself; an uncleared table holds *an
+// earlier search's distance* there, and that reader took it. Measured, that cost
+// recall 0.9728 -> 0.7296 at V = 32 with claiming off, and it is what
+// `test_shared_cache_is_free_of_consequence` was reporting.
+//
+// So a claim publishes in two steps. The claimer takes the slot with CRESV set,
+// writes the distance, fences, and only then clears CRESV; a reader trusts the
+// distance only when CRESV is clear, and the fence is what makes that safe. A
+// reader that finds CRESV set learns that another branch owns the node without
+// learning its distance, which is all exclusive mode needs and is a miss
+// otherwise.
+#define CKEY_BITS 24
+#define CKEY_MASK ((1 << CKEY_BITS) - 1)
+#define CEPOCH_MASK 0x7F                  // generation: 7 bits, 1..127
+#define CRESV       (1 << 31)             // claimed, distance not yet written
+
+// *state: 1 = this call claimed the slot and must compute, store and publish;
+//         0 = the slot is ready and its distance may be read;
+//         2 = another branch has claimed it and has not published yet.
+static const int CACHE_MINE = 1, CACHE_READY = 0, CACHE_RESERVED = 2;
+
+__device__ __forceinline__ int cache_slot(int* table, int H, int key, int epoch,
+                                          int* state) {
+    unsigned mask = (unsigned)(H - 1);
+    unsigned pos = (2654435761u * (unsigned)key) & mask;
+    const int ready = ((epoch & CEPOCH_MASK) << CKEY_BITS) | (key + 1);
+    const int resv  = ready | CRESV;
+    for (int probe = 0; probe < CPROBE; ++probe) {
+        int cur = ((volatile int*)table)[pos];
+        if (cur == ready) { *state = CACHE_READY;    return (int)pos; }
+        if (cur == resv)  { *state = CACHE_RESERVED; return (int)pos; }
+        if ((((unsigned)cur >> CKEY_BITS) & CEPOCH_MASK) != (unsigned)(epoch & CEPOCH_MASK)) {
+            int old = atomicCAS(&table[pos], cur, resv);         // stale: take it
+            if (old == cur)   { *state = CACHE_MINE;     return (int)pos; }
+            if (old == ready) { *state = CACHE_READY;    return (int)pos; }
+            if (old == resv)  { *state = CACHE_RESERVED; return (int)pos; }
+        }
+        pos = (pos + 1) & mask;
+    }
+    return -1;                       // give up and compute it; never a failure
+}
+
+// Order matters and is the whole point: the distance has to be visible before
+// the key says it is there.
+__device__ __forceinline__ void cache_publish(int* table, float* dist, int pos,
+                                              int key, int epoch, float d) {
+    ((volatile float*)dist)[pos] = d;
+    __threadfence();
+    ((volatile int*)table)[pos] = ((epoch & CEPOCH_MASK) << CKEY_BITS) | (key + 1);
+}
+
+// The shared copy of the query. At d >= 1536 shared memory is what caps
+// residency and the query is 70-86% of it, so its *copy* is the lever there --
+// not the query itself, which stays fp32 in the asymmetric scheme and is what
+// the stored side is scored against.
+// Narrow stored formats take an fp16 copy; fp32 and fp16 keep an fp32 one, so
+// the float path stays bit-for-bit equal to the CPU reference and the tests
+// that assert that keep working. The query itself is fp32 in every case -- this
+// is the *copy* the block scores against, and at 4 bits the stored side's error
+// is two orders of magnitude larger than what fp16 adds here.
+template <typename XT> struct QShared { typedef float  T; };
+template <> struct QShared<nib4>      { typedef __half T; };
+template <> struct QShared<nib2>      { typedef __half T; };
+template <> struct QShared<nib1>      { typedef __half T; };
+__device__ __forceinline__ float qval(float v)  { return v; }
+__device__ __forceinline__ float qval(__half v) { return __half2float(v); }
+__device__ __forceinline__ void  qstore(float*  p, float v) { *p = v; }
+__device__ __forceinline__ void  qstore(__half* p, float v) { *p = __float2half(v); }
+
+template <int TEAM, typename XT, typename QT>
+__device__ __forceinline__ float team_dist(const QT* __restrict__ q,
+                                           const XT* __restrict__ x,
+                                           int dim, int metric, int lane, unsigned tmask,
+                                           float sc = 1.f) {
+    constexpr int V = Vec<XT>::N;
+    float acc = 0.f, buf[V];
+    for (int base = lane * V; base < dim; base += TEAM * V) {
+        load_vec<XT>(off_ptr<XT>(x, base), buf);
+        #pragma unroll
+        for (int i = 0; i < V; ++i) {
+            if (Narrow<XT>::BITS == 0 && base + i >= dim) break;   // nib4 needs d % 32 == 0
+            const float qi = qval(q[base + i]);
+            if (metric == METRIC_IP) acc += qi * buf[i];
+            else { const float df = qi - sc * buf[i]; acc += df * df; }
+        }
+    }
+    for (int off = TEAM / 2; off > 0; off >>= 1)
+        acc += __shfl_down_sync(tmask, acc, off, TEAM);
+    // `sc` is the stored vector's dequantisation scale and is 1 for fp32 and
+    // fp16. For inner product it factors out of the sum, so it is applied once
+    // here rather than V times in the loop above; for L2 it cannot and is
+    // applied inside, which is why the narrow path is inner-product only.
+    return (metric == METRIC_IP) ? (1.f - sc * acc) : acc;  // meaningful in lane 0
+}
+
+// An expansion reads one full vector per neighbour and keeps 12.5 of 96: 87% of
+// the bytes it moves are spent deciding against a candidate. The decision needs
+// far less than the vector. A sign code -- one bit per dimension, taken around
+// the corpus mean -- answers it at 1/32 of the bytes, and with the node's own
+// ||x - mu||_1 / d as a scale the estimate lands in the corpus's own units, so
+// it can be compared against the queue's worst entry directly instead of having
+// to be ranked against the other candidates.
+//
+// Measured on MS MARCO at the shipped operating point: skipping every candidate
+// whose estimate exceeds the queue's worst by more than 0.20 lets 27.4% of the
+// slots through and keeps 100% of the candidates the exact test would admit.
+// The margin is in distance units and has to be set per corpus; at 0.30 it lets
+// 85.6% through and buys nothing.
+//
+// <q, x> = alpha * <q, b> + <q, mu>, and with b in {-1, +1},
+// <q, b> = 2 * (sum of q over set bits) - (sum of all q), so one pass over the
+// code words suffices given the query's own sum.
+template <int TEAM, typename QT>
+__device__ __forceinline__ float team_code_ip(const QT* __restrict__ q,
+                                              const int* __restrict__ code,
+                                              float alpha, float qmu, float qsum,
+                                              int dim, int cwords,
+                                              int lane, unsigned tmask) {
+    float acc = 0.f;
+    for (int w = lane; w < cwords; w += TEAM) {
+        const unsigned bits = (unsigned)code[w];
+        const int base = w * 32;
+        #pragma unroll
+        for (int b = 0; b < 32; ++b) {
+            const int i = base + b;
+            if (i >= dim) break;
+            if (bits & (1u << b)) acc += qval(q[i]);
+        }
+    }
+    for (int off = TEAM / 2; off > 0; off >>= 1)
+        acc += __shfl_down_sync(tmask, acc, off, TEAM);
+    // meaningful in lane 0
+    return 1.f - (alpha * (2.f * acc - qsum) + qmu);
+}
+
+// Sort the first `n` candidate slots by (distance, id); never-filled slots carry
+// FLT_MAX / -1 and land at the end. `n` is the smallest power of two covering the
+// graph's out-degree rather than MAXD: at D 64 that is 21 compare-exchange
+// stages instead of 28, and 21 barriers instead of 28, on every expansion. In a
+// wide fan-out -- many shallow branches -- that per-expansion fixed cost is what
+// the kernel is actually spending its time on.
+// Strided over the block, so the network does not assume one thread per
+// element: with fewer threads than candidates each thread takes several
+// positions, which is what lets the block size be chosen for occupancy rather
+// than for the sort.
+__device__ __forceinline__ void bitonic_sort(int* c_id, float* c_d,
+                                             unsigned char* c_l, int tid, int n) {
+    for (int k = 2; k <= n; k <<= 1) {
+        for (int s = k >> 1; s > 0; s >>= 1) {
+          for (int i = tid; i < n; i += BLOCK) {
+            const int ixj = i ^ s;
+            if (ixj > i) {
+            const bool asc = ((i & k) == 0);
+                const bool need = asc ? lt(c_d[ixj], c_id[ixj], c_d[i], c_id[i])
+                                      : lt(c_d[i], c_id[i], c_d[ixj], c_id[ixj]);
+                if (need) {
+                    float td = c_d[i]; c_d[i] = c_d[ixj]; c_d[ixj] = td;
+                    int   ti = c_id[i]; c_id[i] = c_id[ixj]; c_id[ixj] = ti;
+                    unsigned char tl = c_l[i]; c_l[i] = c_l[ixj]; c_l[ixj] = tl;
+                }
+            }
+          }
+          __syncthreads();
+        }
+    }
+}
+
+template <int TEAM, typename XT>
+__global__ void init_kernel(const XT* __restrict__ X,
+                            const float* __restrict__ Qv,
+                            const int*   __restrict__ seeds,
+                            int* ids, float* dist, unsigned char* expd,
+                            unsigned char* lin, int* visited, int* counters,
+                            int dim, int J, int V, int L, int H, int metric,
+                            int* cache_id, float* cache_d, int Hc, float* bound,
+                            int cache_clear, const float* __restrict__ xscale) {
+    const int j = blockIdx.x, q = blockIdx.y;
+    const int tid = threadIdx.x, team = tid / TEAM, lane = tid % TEAM, nteams = BLOCK / TEAM;
+    const unsigned tmask = team_mask<TEAM>(tid);
+    // One dynamic block, carved to the L and D actually in use. Sizing these
+    // to MAXL/MAXD instead cost 6.3 KB a block where 0.9 KB was wanted, and
+    // shared memory per SM is what caps how many blocks run at once.
+    extern __shared__ char smem[];
+    int nsort = 2; while (nsort < V && nsort < MAXD) nsort <<= 1;
+    int*   c_id = (int*)smem;
+    float* c_d  = (float*)(c_id + nsort);
+    typedef typename QShared<XT>::T QT;
+    QT* sq      = (QT*)(c_d + nsort);                // dim queries, QT wide
+    unsigned char* c_l = (unsigned char*)(sq + dim);
+
+    const size_t bid = (size_t)q * J + j;
+    int*  vis = visited  + bid * H;
+    int*  ctr = counters + bid * NCTR;
+    int*  qid = ids      + bid * L;
+    float* qd = dist     + bid * L;
+    unsigned char* qe = expd + bid * L;
+    unsigned char* ql = lin  + bid * L;
+
+    for (int t = tid; t < dim; t += BLOCK) qstore(&sq[t], Qv[(size_t)q * dim + t]);
+    for (int t = tid; t < H; t += BLOCK) vis[t] = 0;    // H == 1: one word, free
+    // The per-query cache and bound belong to the query, not the branch, so the
+    // J blocks of one query clear it between them. Doing it here rather than
+    // from the host removes two full-tensor fills per search -- 3.6 GB at
+    // Q = 3490, V = 128, which was most of the 7.8% spent initialising.
+    // Only when the generation wrapped: otherwise the tag in each slot already
+    // says the table belongs to an earlier search, and writing it over is the
+    // cost this avoids.
+    if (Hc > 0 && cache_clear) {
+        int* cid0 = cache_id + (size_t)q * Hc;
+        for (int t = j * BLOCK + tid; t < Hc; t += J * BLOCK) cid0[t] = 0;
+    }
+    if (bound && j == 0 && tid == 0) bound[q] = FLT_MAX;
+    for (int i = tid; i < nsort; i += BLOCK) { c_id[i] = -1; c_d[i] = FLT_MAX; c_l[i] = 0; }
+    for (int i = tid; i < NCTR; i += BLOCK) ctr[i] = 0;
+    __syncthreads();
+
+    // Every seed is evaluated and inserted; a seed repeated inside one branch is
+    // kept once, as the lowest of its indices.
+    //
+    // That last clause used to be left to the visited table -- whichever team
+    // won the atomicCAS for the repeated node kept its slot. The table dedups
+    // the search itself correctly that way, but here the slot index *is* the
+    // lineage (`c_l[si] = si`), so the label that survived was the one warp
+    // scheduling happened to pick, and `lineage` came out different run to run
+    // on any query holding a duplicate seed. Round-robin reads that label to
+    // choose a parent, so the whole search then went somewhere else; nothing
+    // else in the state moved, which is why it looked like a race in `advance`.
+    // Deduping by index instead is deterministic and costs the duplicate's
+    // distance rather than a wrong answer. See bench/repro_rr_nondeterminism.py.
+    for (int base = 0; base < V; base += nteams) {
+        const int si = base + team;
+        if (si < V) {
+            const int v = seeds[(bid * (size_t)V) + si];
+            if (v >= 0) {
+                // Uniform across the team: every lane reads the same V ints out
+                // of L1, so the shuffles inside team_dist below still see their
+                // whole segment.
+                bool dup = false;
+                for (int t = 0; t < si; ++t)
+                    if (seeds[(bid * (size_t)V) + t] == v) { dup = true; break; }
+                if (!dup) {
+                    if (H > 1 && lane == 0) hash_insert(vis, H, v, &ctr[2]);
+                    float d = team_dist<TEAM, XT>(sq, row_ptr<XT>(X, (size_t)v, dim),
+                                                 dim, metric, lane, tmask,
+                                                 xscale ? xscale[v] : 1.f);
+                    if (lane == 0) {
+                        c_id[si] = v; c_d[si] = d; c_l[si] = (unsigned char)si;
+                        atomicAdd(&ctr[1], 1);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    bitonic_sort(c_id, c_d, c_l, tid, nsort);
+
+    for (int i = tid; i < L; i += BLOCK) {
+        const bool ok = (i < nsort) && (c_id[i] >= 0);
+        qid[i] = ok ? c_id[i] : -1;
+        qd[i]  = ok ? c_d[i]  : FLT_MAX;
+        qe[i]  = ok ? 0 : 1;
+        ql[i]  = ok ? c_l[i] : 0;
+    }
+}
+
+// Occupancy here is capped by registers and not by shared memory. The driver
+// reports 10 blocks/SM at d = 1024 and L = 16, where the thread limit allows 12
+// and shared memory allows 15 -- so the fp32 query vector is not the budget at
+// this dimension, whatever the arithmetic suggests. Asking for 12 brings the
+// compiler from 48 registers to 40 with no spill at all, and the narrow arm
+// takes 4.6--9.5% off its time for it.
+//
+// The bound is per stored format because the two formats want different things.
+// The narrow arm moves little per candidate and is latency-bound, so it wants
+// blocks to hide with; fp16 moves four times the bytes, is already close to the
+// bandwidth it can reach, and loses 1--3% to the tighter register budget. So
+// the narrow path asks for 12 and the wide path keeps what the compiler chose.
+// At d >= 3072 shared memory does bind -- 6 blocks against the register
+// limit's 9 -- and the lever there is the query copy, not this.
+
+// ---------------------------------------------------------------------------
+// The 4-bit distance on the Tensor Cores.
+//
+// team_dist<nib4> spends its time unpacking: per value an OR, a subtract and an
+// FMA, which is why the 4-bit traversal reads at a third of the bandwidth fp16
+// does -- it is bound by per-candidate work, not by bytes. mma.m16n8k64.u4 takes
+// the packed nibbles as they are stored, so the unpacking disappears: B is the
+// candidates' codes straight from memory (offset-binary n in 0..15), and A is the
+// query quantised to 12 bits and split into three nibble rows plus a row of ones:
+//     q ~= lo + del * (256 r0 + 16 r1 + r2),      row 3 = 1
+//     sum_i q_i (n_i - 8) = lo * (sum n - 8 d) + del * (S - 8 sum qq),
+//     S = 256 C0 + 16 C1 + C2,  sum n = C3.
+// Twelve bits cost the same MMAs as four -- the tile has sixteen rows and we use
+// four -- and leave the query error two orders below the 4-bit code's.
+// Layout (m16n8k64 .u4, verified against an integer reference): lane (g, t) holds
+// A row g cols [8t, 8t+8) in a0 and [32+8t, 32+8t+8) in a2 (a1, a3 are rows g+8,
+// unused here); B col g rows [8t, 8t+8) in b0 and [32+8t, ..) in b1; C row g cols
+// 2t, 2t+1 in c0, c1. Lane (g, t) loads one uint4 = code words 16k+4t..16k+4t+3
+// and feeds them to two MMAs; A uses the same permutation, so every MMA pairs the
+// same dimensions on both sides. Needs d % 128 == 0.
+#define TC4_ROWS 4
+// The integer and f16 m16n8k* MMAs used below exist from sm_80. Below that they
+// compile to a trap, and the host never selects a path that reaches them.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#define SWANN_HAS_MMA80 0
+#else
+#define SWANN_HAS_MMA80 1
+#endif
+__device__ __forceinline__ void mma_u4(int* c, unsigned a0, unsigned a2, unsigned b0, unsigned b1) {
+#if !SWANN_HAS_MMA80
+    __trap();
+#else
+    asm volatile("mma.sync.aligned.m16n8k64.row.col.s32.u4.u4.s32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+                 : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0), "r"(b1));
+#endif
+}
+// One warp, 8 candidates k_v[base..base+8). On return lanes 0..3 hold, for the
+// candidates base+2t and base+2t+1, the four row sums in r[0..3] and r[4..7].
+__device__ __forceinline__ void tc4_tile(const unsigned char* __restrict__ X, int dim,
+                                         const unsigned* __restrict__ qrow, int qstride,
+                                         const int* k_v, int base, int n, int lane, int* r) {
+    const int g = lane >> 2, t = lane & 3;
+    const int v = (base + g < n) ? k_v[base + g] : k_v[base];
+    const uint4* b4 = reinterpret_cast<const uint4*>(X + (size_t)v * (size_t)(dim >> 1)) + t;
+    const uint4* a4 = reinterpret_cast<const uint4*>(qrow + g * qstride) + t;
+    int c[4] = {0, 0, 0, 0};
+    const int nk = dim >> 7;                      // 128 dims per uint4 round
+    for (int k = 0; k < nk; ++k) {
+        const uint4 b = __ldg(b4 + k * 4);
+        uint4 a = make_uint4(0, 0, 0, 0);
+        if (g < TC4_ROWS) a = a4[k * 4];
+        mma_u4(c, a.x, a.y, b.x, b.y);
+        mma_u4(c, a.z, a.w, b.z, b.w);
+    }
+    #pragma unroll
+    for (int row = 0; row < TC4_ROWS; ++row) {
+        const int x0 = __shfl_sync(0xffffffffu, c[0], row * 4 + t);
+        const int x1 = __shfl_sync(0xffffffffu, c[1], row * 4 + t);
+        r[row] = x0; r[4 + row] = x1;
+    }
+}
+
+// The same distance on int8 MMAs, for parts where int4 MMA is emulated. On sm_90
+// and sm_120 ptxas lowers mma .u4 to two IMMA.U8 plus a dozen LOP3/SHF per call
+// (and .b1 to four), so the nibbles are widened here instead, once per code
+// word: w & 0x0F0F0F0F holds coordinates 8w+{0,2,4,6} and (w >> 4) & 0x0F0F0F0F
+// the odd ones, three ALU ops for eight values against the decode's thirty-two.
+// Candidates go on M (sixteen a warp, g and g+8), the query on N as byte planes:
+// column 0 = qq >> 8 (high 4 bits), 1 = ones (sum of n), 2 = qq & 255; plane
+// word 2w holds the even coordinates of code word w and 2w+1 the odd ones.
+// m16n8k32 .u8: a0/a1 = rows g/g+8 k[4t,4t+4), a2/a3 = k[16+4t, ..); b0/b1 = col g
+// the same k ranges; c0,c1 = row g cols 2t,2t+1, c2,c3 = row g+8.
+#define TC8_COLS 3
+__device__ __forceinline__ void mma_u8(int* c, unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+                                       unsigned b0, unsigned b1) {
+#if !SWANN_HAS_MMA80
+    __trap();
+#else
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.u8.s32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
+}
+// ---------------------------------------------------------------------------
+// Two-phase sign-code filter for fp32/fp16 corpora on the Tensor Cores.
+//
+// The exact distance reads 2d or 4d bytes and is bandwidth-bound, so the Tensor
+// Cores cannot speed it; they make a filter affordable instead. A 1-bit sign code
+// of x - mu (d/8 bytes) estimates <q, x> = alpha (2 sum_{set bits} q - sum q) +
+// <q, mu>, and the query quantised to 8 bits splits into 8 bit-planes:
+//     sum_{set bits of b} q = lo popc(b) + del sum_j 2^j popc(p_j & b),
+// one mma.m8n8k128.b1.and.popc per 8 candidates per 128 dimensions with the
+// planes as the M rows. A candidate whose estimate lies beyond the frontier
+// limit by more than the margin is never read in full. Lane (g, t) feeds B
+// column g with code words k*16 + t*4 + {0..3}; A row g takes plane g at the same
+// words (row stride cwords + 16, off the banks). Needs cwords % 16 == 0; other
+// widths, sm < 80, and SWANN_CODE_ENGINE=popc use the CUDA-core engine, which
+// produces the same integers.
+__device__ int   d_code_engine = 0;       // 0 = binary MMA where available, 1 = CUDA cores
+__device__ float d_cinit = -1.f;          // provisional-radius slack; < 0 disables
+__device__ __forceinline__ void mma_b1(int& c0, int& c1, unsigned a, unsigned b) {
+#if !SWANN_HAS_MMA80
+    __trap();
+#else
+    asm volatile("mma.sync.aligned.m8n8k128.row.col.s32.b1.b1.s32.and.popc "
+                 "{%0,%1}, {%2}, {%3}, {%0,%1};\n"
+                 : "+r"(c0), "+r"(c1) : "r"(a), "r"(b));
+#endif
+}
+__device__ __forceinline__ void code_tile_mma(const unsigned* __restrict__ planes, int pstride,
+                                              const int* __restrict__ codes, int cwords,
+                                              const int* k_v, int base, int n,
+                                              int* k_S, int* k_pc, int lane) {
+    const int g = lane >> 2, t = lane & 3;
+    const int v = (base + g < n) ? k_v[base + g] : k_v[base];
+    const uint4* c4 = reinterpret_cast<const uint4*>(codes + (size_t)v * cwords) + t;
+    const uint4* a4 = reinterpret_cast<const uint4*>(planes + g * pstride) + t;
+    int c0 = 0, c1 = 0, pc = 0;
+    const int nk = cwords >> 4;
+    for (int k = 0; k < nk; ++k) {
+        const uint4 b = __ldg(c4 + k * 4);
+        const uint4 a = a4[k * 4];
+        mma_b1(c0, c1, a.x, b.x); mma_b1(c0, c1, a.y, b.y);
+        mma_b1(c0, c1, a.z, b.z); mma_b1(c0, c1, a.w, b.w);
+        pc += __popc(b.x) + __popc(b.y) + __popc(b.z) + __popc(b.w);
+    }
+    pc += __shfl_xor_sync(0xffffffffu, pc, 1);
+    pc += __shfl_xor_sync(0xffffffffu, pc, 2);
+    int s0 = c0 << g, s1 = c1 << g;                 // row g is plane g
+    s0 += __shfl_xor_sync(0xffffffffu, s0, 4);  s1 += __shfl_xor_sync(0xffffffffu, s1, 4);
+    s0 += __shfl_xor_sync(0xffffffffu, s0, 8);  s1 += __shfl_xor_sync(0xffffffffu, s1, 8);
+    s0 += __shfl_xor_sync(0xffffffffu, s0, 16); s1 += __shfl_xor_sync(0xffffffffu, s1, 16);
+    const int pa = __shfl_sync(0xffffffffu, pc, (2 * t) * 4);
+    const int pb = __shfl_sync(0xffffffffu, pc, (2 * t + 1) * 4);
+    if (g == 0) {
+        const int i0 = base + 2 * t, i1 = i0 + 1;
+        if (i0 < n) { k_S[i0] = s0; k_pc[i0] = pa; }
+        if (i1 < n) { k_S[i1] = s1; k_pc[i1] = pb; }
+    }
+}
+__device__ __forceinline__ void code_tile_popc(const unsigned* __restrict__ planes, int pstride,
+                                               const int* __restrict__ codes, int cwords,
+                                               const int* k_v, int base, int n,
+                                               int* k_S, int* k_pc, int lane) {
+    const int g = lane >> 2, t = lane & 3;
+    const int v = (base + g < n) ? k_v[base + g] : k_v[base];
+    const unsigned* cw = reinterpret_cast<const unsigned*>(codes + (size_t)v * cwords);
+    int S = 0, pc = 0;
+    for (int w = t; w < cwords; w += 4) {
+        const unsigned b = __ldg(cw + w);
+        pc += __popc(b);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) S += __popc(planes[j * pstride + w] & b) << j;
+    }
+    S += __shfl_xor_sync(0xffffffffu, S, 1);   pc += __shfl_xor_sync(0xffffffffu, pc, 1);
+    S += __shfl_xor_sync(0xffffffffu, S, 2);   pc += __shfl_xor_sync(0xffffffffu, pc, 2);
+    if (t == 0 && base + g < n) { k_S[base + g] = S; k_pc[base + g] = pc; }
+}
+
+// One warp, 16 candidates k_v[base..base+16). On return lanes with t == 0 hold,
+// for candidate base+g: r[0] = high-plane sum, r[1] = sum n, r[2] = low-plane sum;
+// and r[3..5] the same for candidate base+g+8.
+__device__ __forceinline__ void tc8_tile(const unsigned char* __restrict__ X, int dim,
+                                         const unsigned* __restrict__ qb, int qbstride,
+                                         const int* k_v, int base, int n, int lane,
+                                         int& hA, int& nA, int& lA, int& hB, int& nB, int& lB) {
+    const int g = lane >> 2, t = lane & 3;
+    const int va = (base + g < n) ? k_v[base + g] : k_v[base];
+    const int vb = (base + g + 8 < n) ? k_v[base + g + 8] : k_v[base];
+    const size_t row = (size_t)(dim >> 1);
+    const uint4* pa = reinterpret_cast<const uint4*>(X + (size_t)va * row) + t;
+    const uint4* pb = reinterpret_cast<const uint4*>(X + (size_t)vb * row) + t;
+    const unsigned* brow = qb + (g < TC8_COLS ? g : 0) * qbstride;
+    int c[4] = {0, 0, 0, 0};
+    const int nk = dim >> 7;
+    for (int k = 0; k < nk; ++k) {
+        const uint4 xa = __ldg(pa + k * 4), xb = __ldg(pb + k * 4);
+        const uint4* qp = reinterpret_cast<const uint4*>(brow + 2 * (k * 16 + 4 * t));
+        uint4 q0 = qp[0], q1 = qp[1];
+        if (g >= TC8_COLS) { q0 = make_uint4(0, 0, 0, 0); q1 = q0; }
+        const unsigned wa[4] = {xa.x, xa.y, xa.z, xa.w}, wb[4] = {xb.x, xb.y, xb.z, xb.w};
+        const unsigned qq[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            mma_u8(c, wa[j] & 0x0F0F0F0Fu, wb[j] & 0x0F0F0F0Fu,
+                   (wa[j] >> 4) & 0x0F0F0F0Fu, (wb[j] >> 4) & 0x0F0F0F0Fu, qq[2 * j], qq[2 * j + 1]);
+    }
+    const int la = __shfl_down_sync(0xffffffffu, c[0], 1);   // lane t=1, col 2: low plane
+    const int lb = __shfl_down_sync(0xffffffffu, c[2], 1);
+    hA = c[0]; nA = c[1]; lA = la; hB = c[2]; nB = c[3]; lB = lb;
+}
+
+template <typename XT>
+struct Resident { static const int BLOCKS = 10; };          // fp32 and fp16
+#ifndef NIB4_RESIDENT
+#define NIB4_RESIDENT 12
+#endif
+template <> struct Resident<nib4> { static const int BLOCKS = NIB4_RESIDENT; };
+template <> struct Resident<nib2> { static const int BLOCKS = 12; };
+template <> struct Resident<nib1> { static const int BLOCKS = 12; };
+
+template <int TEAM, typename XT, bool TCK>
+__device__ __forceinline__ void advance_body(const XT* __restrict__ X,
+                               const int*   __restrict__ G,
+                               const float* __restrict__ Qv,
+                               int* ids, float* dist, unsigned char* expd,
+                               unsigned char* lin, int* visited, int* counters,
+                               int dim, int D, int J, int L, int H,
+                               int metric, int delta, int max_expansions,
+                               int policy, int V, float stop_eps, int kstop,
+                               int* cache_id, float* cache_d, int Hc, float* bound,
+                               int cache_epoch,
+                               int exclusive, int stall_patience,
+                               float crowd_frac, const int* active,
+                               const int* __restrict__ codes,
+                               const float* __restrict__ alpha,
+                               const float* __restrict__ cmu,
+                               int cwords, float cmargin,
+                               const int* __restrict__ deg, int Dmax,
+                               const float* __restrict__ xscale, int tc4) {
+    // With `active`, the grid is a compacted list of the (query, branch) pairs
+    // still running rather than the full J x Q rectangle. Branches finish at
+    // very different times -- mean 5 expansions against a maximum of 25 -- so a
+    // rectangular grid keeps launching blocks that exit on their first test
+    // while the slowest block in flight holds its slot. Re-forming the grid
+    // between chunks is what chunked-prefill does for a batch of uneven
+    // requests, and the state here is already resumable, so it costs nothing
+    // but the launch.
+    const int flat = active ? active[blockIdx.x] : (int)(blockIdx.y * gridDim.x + blockIdx.x);
+    const int j = active ? (flat % J) : (int)blockIdx.x;
+    const int q = active ? (flat / J) : (int)blockIdx.y;
+    const int tid = threadIdx.x;
+    const int team = tid / TEAM, lane = tid % TEAM, nteams = BLOCK / TEAM;
+    const unsigned tmask = team_mask<TEAM>(tid);
+    // One dynamic block, carved to the L and D actually in use (see init_kernel).
+    // `Dmax` and not the row width D: with a per-node degree the adjacency
+    // matrix is as wide as the *widest* node, and sizing the candidate buffers
+    // to that width would charge every node for it.
+    extern __shared__ char smem[];
+    int nsort = 2; while (nsort < Dmax && nsort < MAXD) nsort <<= 1;
+    int*   s_id = (int*)smem;
+    int*   n_id = s_id + L;
+    int*   c_id = n_id + L;
+    float* s_d  = (float*)(c_id + nsort);
+    float* n_d  = s_d + L;
+    float* c_d  = n_d + L;
+    typedef typename QShared<XT>::T QT;
+    QT* sq      = (QT*)(c_d + nsort);
+    unsigned char* s_e = (unsigned char*)(sq + dim);
+    unsigned char* s_l = s_e + L;
+    unsigned char* n_e = s_l + L;
+    unsigned char* n_l = n_e + L;
+    unsigned char* c_l = n_l + L;
+    // Where the probe phase leaves what the teams need: the slot a neighbour
+    // hashed to, the distance already in it, and whether this block claimed it.
+    int*   p_slot = (int*)(c_l + nsort);
+    float* p_d    = (float*)(p_slot + nsort);
+    unsigned char* p_claim = (unsigned char*)(p_d + nsort);
+    // Tensor Core 4-bit path: the fresh candidates of one expansion and the
+    // query's 12-bit nibble rows, 16-byte aligned for the uint4 loads.
+    constexpr bool NIB4 = std::is_same<XT, nib4>::value;
+    const bool TC = NIB4 && TCK && tc4;   // compiled out of the CUDA-core instantiation
+    // Two-phase filter for fp32/fp16 corpora with sign codes (tc4 != 0 there
+    // means "two-phase on"); same kernel instantiation, same probe phase.
+    constexpr bool WIDE = std::is_same<XT, float>::value || std::is_same<XT, __half>::value;
+    const bool TP2 = WIDE && TCK && tc4 && codes;
+    int* k_v = nullptr; int* k_nidx = nullptr; int* k_slot = nullptr; int* k_st = nullptr;
+    int* k_S = nullptr; int* k_pc = nullptr;
+    unsigned* qrow = nullptr;
+    const int qstride = (dim >> 3) + 16;            // words a row, padded off the banks
+    const int qbstride = (dim >> 2) + 8;            // int8 path: words a byte plane
+    const int pstride = cwords + 16;                // two-phase: words a query bit-plane
+    if (TC || TP2) {
+        size_t off = (size_t)((p_claim + nsort) - (unsigned char*)smem);
+        off = (off + 15) & ~(size_t)15;
+        k_v = (int*)(smem + off);
+        k_nidx = k_v + nsort; k_slot = k_nidx + nsort; k_st = k_slot + nsort;
+        k_S = k_st + nsort; k_pc = k_S + nsort;
+        qrow = (unsigned*)(k_pc + nsort);             // 6 * nsort ints: still 16-aligned
+    }
+    __shared__ int s_ns;
+    __shared__ float s_pr;
+    __shared__ int s_nc;
+    __shared__ float s_tlo, s_tdel, s_tred[2][BLOCK / 32];
+    __shared__ unsigned long long s_tsum;
+    __shared__ int   s_slot, s_p, s_plin;
+    // 256 lineage bits, because lineage is a uint8 and V may be up to 256. This
+    // was one 32-bit word, which silently shifted out of range for V > 32 -- the
+    // measurements at V = 32 sat exactly on that boundary.
+    __shared__ unsigned s_retired[8];
+    // Stalling is a different signal from stop_eps: eps asks "is the frontier
+    // too far", this asks "has the answer stopped moving". A hard query keeps a
+    // close frontier for a long time without improving, and only this catches it.
+    __shared__ float s_best_k;
+    __shared__ int   s_stall;
+    // How much of an expansion landed on ground already covered -- this branch's
+    // own visited set, or a node another branch has claimed. The cache knows this
+    // for free, and it says "you are retreading" directly, where stop_eps can only
+    // ask "are you far". A branch whose neighbours are all already taken has
+    // nowhere to go, and spending its remaining budget is what makes the
+    // uncoordinated arm saturate.
+    __shared__ int s_nbr, s_cov, s_crowd_run;
+    __shared__ int s_nkeep;        // candidates that can still reach the queue
+
+    const size_t bid = (size_t)q * J + j;
+    int*  vis = visited  + bid * H;
+    int*  ctr = counters + bid * NCTR;
+    int*  qid = ids      + bid * L;
+    float* qd = dist     + bid * L;
+    unsigned char* qe = expd + bid * L;
+    unsigned char* ql = lin  + bid * L;
+    int*   cid = (Hc > 0) ? cache_id + (size_t)q * Hc : nullptr;
+    float* cdd = (Hc > 0) ? cache_d  + (size_t)q * Hc : nullptr;
+
+    for (int t = tid; t < dim; t += BLOCK) qstore(&sq[t], Qv[(size_t)q * dim + t]);
+    if (TC) {
+        // q ~= lo + del * qq, qq in 0..4095, stored as three nibble rows (high,
+        // mid, low) plus a row of ones; word w holds dimensions 8w..8w+7, low
+        // nibble first, exactly as the corpus codes are packed.
+        const int wid = tid >> 5, l32 = tid & 31;
+        float lo = FLT_MAX, hi = -FLT_MAX;
+        for (int t = tid; t < dim; t += BLOCK) {
+            const float x = Qv[(size_t)q * dim + t]; lo = fminf(lo, x); hi = fmaxf(hi, x);
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            lo = fminf(lo, __shfl_xor_sync(0xffffffffu, lo, o));
+            hi = fmaxf(hi, __shfl_xor_sync(0xffffffffu, hi, o));
+        }
+        if (l32 == 0) { s_tred[0][wid] = lo; s_tred[1][wid] = hi; }
+        if (tid == 0) s_tsum = 0ull;
+        __syncthreads();
+        if (tid == 0) {
+            for (int w = 1; w < BLOCK / 32; ++w) { lo = fminf(lo, s_tred[0][w]); hi = fmaxf(hi, s_tred[1][w]); }
+            s_tlo = lo; s_tdel = (hi > lo) ? (hi - lo) / 4095.f : 1.f;
+        }
+        __syncthreads();
+        const float qlo = s_tlo, qinv = 1.f / s_tdel;
+        unsigned long long part = 0ull;
+        for (int w = tid; w < (dim >> 3); w += BLOCK) {
+            unsigned r0 = 0u, r1 = 0u, r2 = 0u;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float x = Qv[(size_t)q * dim + w * 8 + i];
+                const int qq = min(4095, max(0, __float2int_rn((x - qlo) * qinv)));
+                part += (unsigned)qq;
+                r0 |= (unsigned)(qq >> 8) << (4 * i);
+                r1 |= (unsigned)((qq >> 4) & 15) << (4 * i);
+                r2 |= (unsigned)(qq & 15) << (4 * i);
+            }
+            if (tc4 == 2) {
+                // byte planes: word 2w = even coordinates, 2w+1 = odd
+                unsigned h0 = 0u, h1 = 0u, l0 = 0u, l1 = 0u;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float x = Qv[(size_t)q * dim + w * 8 + i];
+                    const int qq = min(4095, max(0, __float2int_rn((x - qlo) * qinv)));
+                    const int sh = 8 * (i >> 1);
+                    if (i & 1) { h1 |= (unsigned)(qq >> 8) << sh; l1 |= (unsigned)(qq & 255) << sh; }
+                    else       { h0 |= (unsigned)(qq >> 8) << sh; l0 |= (unsigned)(qq & 255) << sh; }
+                }
+                qrow[0 * qbstride + 2 * w] = h0; qrow[0 * qbstride + 2 * w + 1] = h1;
+                qrow[1 * qbstride + 2 * w] = 0x01010101u; qrow[1 * qbstride + 2 * w + 1] = 0x01010101u;
+                qrow[2 * qbstride + 2 * w] = l0; qrow[2 * qbstride + 2 * w + 1] = l1;
+            } else {
+                qrow[0 * qstride + w] = r0; qrow[1 * qstride + w] = r1;
+                qrow[2 * qstride + w] = r2; qrow[3 * qstride + w] = 0x11111111u;
+            }
+        }
+        atomicAdd(&s_tsum, part);
+        __syncthreads();
+    }
+    if (TP2) {
+        // q quantised to 8 bits over its own range, stored as 8 bit-planes; bit b
+        // of word w is dimension 32 w + b, as in the codes.
+        const int wid = tid >> 5, l32 = tid & 31;
+        float lo = FLT_MAX, hi = -FLT_MAX;
+        for (int t = tid; t < dim; t += BLOCK) {
+            const float x = Qv[(size_t)q * dim + t]; lo = fminf(lo, x); hi = fmaxf(hi, x);
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            lo = fminf(lo, __shfl_xor_sync(0xffffffffu, lo, o));
+            hi = fmaxf(hi, __shfl_xor_sync(0xffffffffu, hi, o));
+        }
+        if (l32 == 0) { s_tred[0][wid] = lo; s_tred[1][wid] = hi; }
+        __syncthreads();
+        if (tid == 0) {
+            for (int w = 1; w < BLOCK / 32; ++w) { lo = fminf(lo, s_tred[0][w]); hi = fmaxf(hi, s_tred[1][w]); }
+            s_tlo = lo; s_tdel = (hi > lo) ? (hi - lo) / 255.f : 1.f;
+        }
+        __syncthreads();
+        const float qlo = s_tlo, qinv = 1.f / s_tdel;
+        for (int w = wid; w < cwords; w += BLOCK / 32) {
+            const int i = w * 32 + l32;
+            int qq = 0;
+            if (i < dim) qq = min(255, max(0, __float2int_rn((Qv[(size_t)q * dim + i] - qlo) * qinv)));
+            #pragma unroll
+            for (int jj = 0; jj < 8; ++jj) {
+                const unsigned bits = __ballot_sync(0xffffffffu, (qq >> jj) & 1);
+                if (l32 == 0) qrow[jj * pstride + w] = bits;
+            }
+        }
+        __syncthreads();
+    }
+    // <q, mu> and sum(q) are the same for every candidate of this query, so the
+    // estimator needs them once rather than per neighbour.
+    __shared__ float s_qmu, s_qsum, s_rad;
+    if (tid == 0) { s_qmu = 0.f; s_qsum = 0.f; }
+    __syncthreads();
+    if (codes) {
+        float a = 0.f, b = 0.f;
+        for (int t = tid; t < dim; t += BLOCK) {
+            const float qt = Qv[(size_t)q * dim + t];
+            a += qt * cmu[t]; b += qt;
+        }
+        atomicAdd(&s_qmu, a); atomicAdd(&s_qsum, b);
+    }
+    __syncthreads();                       // s_qmu / s_qsum are read below
+    for (int i = tid; i < L; i += BLOCK) {
+        s_id[i] = qid[i]; s_d[i] = qd[i]; s_e[i] = qe[i]; s_l[i] = ql[i];
+    }
+    // Retirement is re-derived every call rather than stored: it is a function
+    // of the state, it is monotone, and a re-check costs no expansion.
+    for (int i = tid; i < 8; i += BLOCK) s_retired[i] = 0u;
+    if (tid == 0) { s_best_k = FLT_MAX; s_stall = 0; s_crowd_run = 0; }
+    __syncthreads();
+
+    for (int step = 0; step < delta; ++step) {
+        if (ctr[0] >= max_expansions) break;          // uniform: ctr[0] only moves in tid 0
+        if (tid == 0) {
+            s_slot = -1;
+            const bool early = (stop_eps >= 0.f);
+            // The radius is the k-th best this branch holds -- or its L-th, when
+            // the queue is narrower than k. L < k is not degenerate: the answer
+            // is merged across V branches, so a branch holding fewer than k
+            // results is contributing its share and nothing is lost. What does
+            // change is the rule's strictness: the L-th best is nearer than the
+            // k-th would be, so the radius is tighter and lineages retire
+            // sooner. That is a shift along the recall/work curve, which eps is
+            // there to move, not a change in what the search may return.
+            const int kr = (kstop < L) ? kstop : L;
+            float radius = (kr > 0 && s_id[kr - 1] >= 0) ? s_d[kr - 1] : FLT_MAX;
+            if (bound) {                      // what the whole query knows, not this branch
+                const float gb = ((volatile float*)bound)[q];
+                if (gb < radius) radius = gb;
+            }
+            const float limit = (radius == FLT_MAX) ? FLT_MAX : radius * (1.f + stop_eps);
+            // The code filter needs this one, not the radius. The queue is a
+            // frontier and not just a result list: a candidate worse than the
+            // k-th best can still be the node that leads to a better one, and
+            // dropping those costs recall (-0.0010 measured when the radius was
+            // used). `limit` is the line the search itself will not expand past,
+            // so a candidate beyond it plus a margin is one the search was
+            // never going to follow.
+            s_rad = limit;
+
+            if (policy == POLICY_ROUND_ROBIN && V > 1) {
+                // Each lineage gets its turn, so the nearest seed's basin cannot
+                // starve the others -- and a lineage that is done, or that can no
+                // longer reach anything good, gives its turns back instead of
+                // spending them.
+                for (int turn = 0; turn < V && s_slot < 0; ++turn) {
+                    const int want = (ctr[0] + turn) % V;
+                    if (s_retired[want >> 5] & (1u << (want & 31))) continue;
+                    int found = -1;
+                    for (int i = 0; i < L; ++i)
+                        if (s_id[i] >= 0 && s_e[i] == 0 && s_l[i] == want) { found = i; break; }
+                    if (found < 0) { s_retired[want >> 5] |= (1u << (want & 31)); continue; }
+                    if (early && s_d[found] > limit) {
+                        s_retired[want >> 5] |= (1u << (want & 31)); continue;
+                    }
+                    s_slot = found;
+                }
+                if (s_slot < 0 && !early) {          // legacy fallback: global best
+                    for (int i = 0; i < L; ++i)
+                        if (s_id[i] >= 0 && s_e[i] == 0) { s_slot = i; break; }
+                }
+            } else {
+                for (int i = 0; i < L; ++i)
+                    if (s_id[i] >= 0 && s_e[i] == 0) {
+                        // s_retired is all zeros unless a crowd or round-robin
+                        // retirement set it, so this is a no-op by default.
+                        const unsigned li = s_l[i];
+                        if (s_retired[li >> 5] & (1u << (li & 31))) continue;
+                        if (!early || s_d[i] <= limit) s_slot = i;
+                        break;
+                    }
+            }
+            if (s_slot >= 0) {
+                s_e[s_slot] = 1; s_p = s_id[s_slot]; s_plin = s_l[s_slot]; ctr[0] += 1;
+            } else {
+                ctr[3] = 1;
+            }
+        }
+        __syncthreads();
+        if (s_slot < 0) break;
+        const int p = s_p;
+        const unsigned char plin = (unsigned char)s_plin;
+        // How many of p's row are edges. Without a `deg` array the row is the
+        // degree and this is the old behaviour exactly; with one, every bound
+        // below is p's own degree, so a node the prune left short does not pay
+        // for the slots it did not fill. p is uniform across the block and so
+        // is this read, which the broadcast serves out of L1.
+        const int dp = deg ? deg[p] : D;
+        int psort = 2; while (psort < dp && psort < MAXD) psort <<= 1;
+
+        for (int i = tid; i < psort; i += BLOCK) { c_id[i] = -1; c_d[i] = FLT_MAX; c_l[i] = 0; }
+        if (tid == 0) { s_nbr = 0; s_cov = 0; }
+        __syncthreads();
+
+        // One thread per neighbour, so every table lookup is issued at once.
+        // The lookup is a dependent random read that gates the vector read
+        // behind it, and taken a team at a time it serialises into D/nteams
+        // rounds with fifteen of sixteen lanes waiting on the shuffle. Here it
+        // is one round and no shuffle, and nothing is computed that would not
+        // have been: the teams below read the answers instead of fetching them.
+        if (Hc > 0) {
+            for (int i = tid; i < dp; i += BLOCK) {
+                const int v = G[(size_t)p * D + i];
+                int slot = -1, state = CACHE_MINE;
+                float dd = FLT_MAX;
+                if (v >= 0) {
+                    slot = cache_slot(cid, Hc, v, cache_epoch, &state);
+                    // Only a published slot carries a distance. A reserved one
+                    // says "someone owns this" and nothing more.
+                    dd = (slot >= 0 && state == CACHE_READY)
+                             ? ((volatile float*)cdd)[slot] : FLT_MAX;
+                }
+                p_slot[i] = slot; p_d[i] = dd;
+                p_claim[i] = (unsigned char)state;
+            }
+            __syncthreads();
+        }
+
+        if (TC || TP2) {
+        // ---- Tensor Core expansion: decide every neighbour at once, one
+        // thread each, then score the fresh ones eight to a warp. Same decisions
+        // as the team loop below, in the same order per neighbour.
+        if (tid == 0) s_nc = 0;
+        __syncthreads();
+        for (int i = tid; i < dp; i += BLOCK) {
+            const int v = G[(size_t)p * D + i];
+            if (v < 0) continue;
+            atomicAdd(&s_nbr, 1);
+            int isnew = 1;
+            if (H > 1) isnew = hash_insert(vis, H, v, &ctr[2]);
+            if (!isnew) { atomicAdd(&s_cov, 1); continue; }
+            int slot = -1, state = CACHE_MINE;
+            float d = FLT_MAX;
+            if (Hc > 0) { slot = p_slot[i]; d = p_d[i]; state = (int)p_claim[i]; }
+            const bool others = (slot >= 0) && (state != CACHE_MINE);
+            if (exclusive && others) {
+                atomicAdd(&ctr[4], 1); atomicAdd(&s_cov, 1);
+            } else if (d == FLT_MAX) {
+                const int k = atomicAdd(&s_nc, 1);
+                k_v[k] = v; k_nidx[k] = i; k_slot[k] = slot; k_st[k] = state;
+            } else {
+                atomicAdd(&ctr[4], 1);
+                c_id[i] = v; c_d[i] = d; c_l[i] = plin;
+            }
+        }
+        __syncthreads();
+        if (TC) {
+            const int nc = s_nc, wid = tid >> 5, l32 = tid & 31;
+            const float qlo = s_tlo, qdel = s_tdel;
+            const long long qsum8 = 8ll * (long long)s_tsum;
+            auto finish = [&](int idx, long long S, long long sn_raw) {
+                const long long sn = sn_raw - 8ll * dim;
+                const float acc = qlo * (float)sn + qdel * (float)(S - qsum8);
+                const int v = k_v[idx];
+                const float d = 1.f - (xscale ? xscale[v] : 1.f) * acc;
+                const int slot = k_slot[idx];
+                if (slot >= 0 && k_st[idx] == CACHE_MINE) {
+                    cache_publish(cid, cdd, slot, v, cache_epoch, d);
+                    atomicAdd(&ctr[5], 1);
+                }
+                atomicAdd(&ctr[1], 1);
+                const int ni = k_nidx[idx];
+                c_id[ni] = v; c_d[ni] = d; c_l[ni] = plin;
+            };
+            if (tc4 == 2) {
+                for (int base = wid * 16; base < nc; base += (BLOCK / 32) * 16) {
+                    int hA, nA, lA, hB, nB, lB;
+                    tc8_tile(reinterpret_cast<const unsigned char*>(X), dim, qrow, qbstride,
+                             k_v, base, nc, l32, hA, nA, lA, hB, nB, lB);
+                    if ((l32 & 3) == 0) {
+                        const int g = l32 >> 2;
+                        if (base + g < nc)     finish(base + g, 256ll * hA + lA, nA);
+                        if (base + g + 8 < nc) finish(base + g + 8, 256ll * hB + lB, nB);
+                    }
+                }
+            } else {
+                for (int base = wid * 8; base < nc; base += (BLOCK / 32) * 8) {
+                    int r[8];
+                    tc4_tile(reinterpret_cast<const unsigned char*>(X), dim, qrow, qstride,
+                             k_v, base, nc, l32, r);
+                    if (l32 < 4) {
+                        #pragma unroll
+                        for (int h = 0; h < 2; ++h) {
+                            const int idx = base + 2 * l32 + h;
+                            if (idx >= nc) continue;
+                            const int* rr = r + 4 * h;
+                            finish(idx, 256ll * rr[0] + 16ll * rr[1] + (long long)rr[2], rr[3]);
+                        }
+                    }
+                }
+            }
+        } else {
+            // ---- fp32/fp16 two-phase: estimate the fresh candidates from their
+            // sign codes, then give the exact distance only to the survivors,
+            // packed densely onto the teams.
+            const int nc = s_nc, wid = tid >> 5, l32 = tid & 31;
+            const float cinit = d_cinit;
+            const bool have_rad = (s_rad != FLT_MAX);
+            // Before the queue holds k entries there is no radius and every fresh
+            // neighbour of a branch's first expansion would be scored exactly.
+            // With cinit >= 0 the estimates supply a provisional one: R* = the
+            // kr-th smallest of the queue's exact distances and the candidates'
+            // estimates; skip when est > R* (1 + eps) + cinit.
+            const bool estimated = nc > 0 && (have_rad || cinit >= 0.f);
+            if (tid == 0) { s_ns = 0; s_pr = FLT_MAX; }
+            if (estimated) {
+                const bool use_mma = SWANN_HAS_MMA80 && d_code_engine == 0 && (cwords % 16) == 0;
+                for (int base = wid * 8; base < nc; base += (BLOCK / 32) * 8) {
+                    if (use_mma) code_tile_mma(qrow, pstride, codes, cwords, k_v, base, nc, k_S, k_pc, l32);
+                    else         code_tile_popc(qrow, pstride, codes, cwords, k_v, base, nc, k_S, k_pc, l32);
+                }
+                __syncthreads();
+                float est = FLT_MAX;
+                if (tid < nc) {
+                    const float sset = s_tlo * (float)k_pc[tid] + s_tdel * (float)k_S[tid];
+                    est = 1.f - (alpha[k_v[tid]] * (2.f * sset - s_qsum) + s_qmu);
+                }
+                float thr = s_rad + cmargin;
+                if (!have_rad) {
+                    if (tid < nc) k_pc[tid] = __float_as_int(est);   // own slot only
+                    __syncthreads();
+                    const int kr = (kstop < L) ? kstop : L;
+                    #pragma unroll 1
+                    for (int e = tid; e < L + nc; e += BLOCK) {
+                        const bool isq = e < L;
+                        if (isq && s_id[e] < 0) continue;
+                        const float x = isq ? s_d[e] : __int_as_float(k_pc[e - L]);
+                        int r = 0;
+                        #pragma unroll 1
+                        for (int i = 0; i < L; ++i)
+                            if (s_id[i] >= 0 && (s_d[i] < x || (s_d[i] == x && i < e))) ++r;
+                        #pragma unroll 1
+                        for (int i = 0; i < nc; ++i) {
+                            const float y = __int_as_float(k_pc[i]);
+                            if (y < x || (y == x && i + L < e)) ++r;
+                        }
+                        if (r == kr - 1) s_pr = x;
+                    }
+                    __syncthreads();
+                    thr = (s_pr == FLT_MAX) ? FLT_MAX : s_pr * (1.f + fmaxf(stop_eps, 0.f)) + cinit;
+                }
+                bool survive = false;
+                if (tid < nc) {
+                    if (est > thr) {
+                        // never read: a slot this branch took is handed back as
+                        // stale, as in the one-phase filter, and nothing is queued
+                        atomicAdd(&ctr[10], 1);
+                        const int slot = k_slot[tid];
+                        if (slot >= 0 && k_st[tid] == CACHE_MINE) ((volatile int*)cid)[slot] = 0;
+                    } else {
+                        survive = true;
+                    }
+                }
+                __syncthreads();                           // k_S is read above, reused below
+                if (survive) k_S[atomicAdd(&s_ns, 1)] = tid;
+            } else if (tid == 0) {
+                s_ns = nc;
+            }
+            __syncthreads();
+            const int ns = s_ns;
+            for (int r = team; r < ns; r += nteams) {
+                const int k = estimated ? k_S[r] : r;
+                const int v = k_v[k], slot = k_slot[k];
+                const float d = team_dist<TEAM, XT>(sq, row_ptr<XT>(X, (size_t)v, dim),
+                                                    dim, metric, lane, tmask, 1.f);
+                if (lane == 0) {
+                    if (slot >= 0 && k_st[k] == CACHE_MINE) {
+                        cache_publish(cid, cdd, slot, v, cache_epoch, d);
+                        atomicAdd(&ctr[5], 1);
+                    }
+                    atomicAdd(&ctr[1], 1);
+                    const int ni = k_nidx[k];
+                    c_id[ni] = v; c_d[ni] = d; c_l[ni] = plin;
+                }
+            }
+        }
+        } else
+        // Expand p. Candidate i keeps the fixed slot i of G[p], so which lane did
+        // the work never changes the result, and it inherits p's lineage.
+        for (int base = 0; base < dp; base += nteams) {
+            const int nidx = base + team;
+            if (nidx < dp) {
+                const int v = G[(size_t)p * D + nidx];
+                if (v >= 0) {
+                    if (lane == 0) atomicAdd(&s_nbr, 1);
+                    int isnew = 1;
+                    if (H > 1) {
+                        if (lane == 0) isnew = hash_insert(vis, H, v, &ctr[2]);
+                        isnew = __shfl_sync(tmask, isnew, 0, TEAM);
+                    }
+                    if (!isnew) { if (lane == 0) atomicAdd(&s_cov, 1); }
+                    if (isnew) {
+                        int slot = -1, state = CACHE_MINE;
+                        float d = FLT_MAX;
+                        if (Hc > 0) {
+                            slot = p_slot[nidx];
+                            d = p_d[nidx];
+                            state = (int)p_claim[nidx];
+                        }
+                        // Another branch owns this node, published or not. In
+                        // exclusive mode that is the claim and the node is left
+                        // to them; a reserved slot counts the same way, which is
+                        // the point of distinguishing it from a ready one.
+                        const bool others = (slot >= 0) && (state != CACHE_MINE);
+                        if (exclusive && others) {
+                            if (lane == 0) atomicAdd(&ctr[4], 1);
+                        } else if (d == FLT_MAX) {               // not cached yet
+                            // Decide from the code before paying for the vector:
+                            // a candidate the estimate puts beyond the queue's
+                            // worst by more than the margin cannot enter it, so
+                            // its vector is never read. The result is a skip
+                            // rather than a `continue` -- the neighbour loop
+                            // closes on a __syncthreads() that every team has to
+                            // reach, and teams diverge here.
+                            bool skip = false;
+                            if (codes) {
+                                float est = team_code_ip<TEAM>(
+                                    sq, codes + (size_t)v * cwords, alpha[v],
+                                    s_qmu, s_qsum, dim, cwords, lane, tmask);
+                                est = __shfl_sync(tmask, est, 0, TEAM);
+                                skip = (s_rad != FLT_MAX) && (est > s_rad + cmargin);
+                                if (skip && lane == 0) {
+                                    atomicAdd(&ctr[10], 1);
+                                    // A slot taken and then not evaluated would
+                                    // stay reserved for the rest of the search,
+                                    // closing a node nobody ever computed. Give
+                                    // it back as stale instead.
+                                    if (slot >= 0 && state == CACHE_MINE)
+                                        ((volatile int*)cid)[slot] = 0;
+                                }
+                            }
+                            if (!skip) {
+                                d = team_dist<TEAM, XT>(sq, row_ptr<XT>(X, (size_t)v, dim),
+                                                        dim, metric, lane, tmask,
+                                                        xscale ? xscale[v] : 1.f);
+                                if (lane == 0) {
+                                    // Publish only the slot this branch took.
+                                    // Writing one another branch reserved would
+                                    // hand it a distance for a node it is still
+                                    // computing.
+                                    if (slot >= 0 && state == CACHE_MINE) {
+                                        cache_publish(cid, cdd, slot, v,
+                                                      cache_epoch, d);
+                                        atomicAdd(&ctr[5], 1);
+                                    }
+                                    atomicAdd(&ctr[1], 1);
+                                }
+                            }
+                        } else if (lane == 0) {
+                            atomicAdd(&ctr[4], 1);
+                        }
+                        const bool taken = exclusive && others;
+                        if (lane == 0 && taken) atomicAdd(&s_cov, 1);
+                        // d == FLT_MAX here means the code filter declined to
+                        // score this candidate, so there is no distance to
+                        // queue. Writing the slot anyway put a real id at
+                        // FLT_MAX into the buffer, and the live-candidate test
+                        // below admits anything while the queue is still short
+                        // of L -- after which the entry can be selected as a
+                        // parent and can reach the output.
+                        if (lane == 0 && !taken && d != FLT_MAX) {
+                            c_id[nidx] = v; c_d[nidx] = d; c_l[nidx] = plin;
+                        }
+                    }
+                }
+            }
+        }
+        // One barrier for the whole neighbour list, not one per round. The
+        // rounds were independent once the table lookups moved to their own
+        // phase: a team writes only its own candidate slot and reads only the
+        // buffer that phase filled, so nothing a later round needs is produced
+        // by an earlier one.
+        __syncthreads();
+
+        // Sort only what can still reach the queue. The builder paid for D
+        // neighbours, but a candidate no better than the queue's worst cannot
+        // enter it, and measurement puts that live fraction at 10-16 of 64. A
+        // bitonic sort is (log n)(log n + 1)/2 barriers, so cutting n from 64 to
+        // 16 cuts 21 stages to 10. nsort <= MAXD == BLOCK, so each thread owns
+        // exactly one slot and the compaction needs no second buffer.
+        //
+        // <= rather than <: lt() breaks a distance tie by id, so a candidate at
+        // exactly the worst distance can still displace it.
+        {
+            const float worst = (s_id[L - 1] >= 0) ? s_d[L - 1] : FLT_MAX;
+            int kv = -1; float kd = FLT_MAX; unsigned char kl = 0;
+            bool keep = false;
+            if (tid < psort) {
+                kv = c_id[tid]; kd = c_d[tid]; kl = c_l[tid];
+                keep = (kv >= 0) && (worst == FLT_MAX || kd <= worst);
+            }
+            if (tid == 0) s_nkeep = 0;
+            __syncthreads();
+            int pos = -1;
+            if (keep) pos = atomicAdd(&s_nkeep, 1);
+            __syncthreads();
+            if (tid < psort) { c_id[tid] = -1; c_d[tid] = FLT_MAX; c_l[tid] = 0; }
+            __syncthreads();
+            if (keep) { c_id[pos] = kv; c_d[pos] = kd; c_l[pos] = kl; }
+            if (tid == 0) { ctr[8] += s_nkeep; ctr[9] += 1; }
+            __syncthreads();
+        }
+        int msort = 2; while (msort < s_nkeep) msort <<= 1;
+        if (msort > psort) msort = psort;
+        bitonic_sort(c_id, c_d, c_l, tid, msort);
+
+        // Two sorted runs -> best L, one output slot per thread.
+        //
+        // The serial two-pointer merge this replaces ran up to L + D steps in
+        // thread 0 with the other 127 idle, every expansion. Merge-path instead:
+        // output slot o is fed by exactly i elements of the queue and o - i of
+        // the candidates, and that i is found by a binary search of log(L) steps
+        // that each thread can run on its own. Same output, same tie-break.
+        for (int o = tid; o < L; o += BLOCK) {
+            int lo = max(0, o - msort), hi = min(o, L);
+            while (lo < hi) {
+                const int i = (lo + hi) >> 1, j = o - i;
+                if (j > 0 && !lt(c_d[j - 1], c_id[j - 1], s_d[i], s_id[i])) lo = i + 1;
+                else                                                       hi = i;
+            }
+            const int i = lo, j = o - i;
+            const bool takeA = (j >= msort) ||
+                               (i < L && lt(s_d[i], s_id[i], c_d[j], c_id[j]));
+            if (takeA) { n_id[o] = s_id[i]; n_d[o] = s_d[i]; n_e[o] = s_e[i]; n_l[o] = s_l[i]; }
+            else       { n_id[o] = c_id[j]; n_d[o] = c_d[j]; n_e[o] = 0;      n_l[o] = c_l[j]; }
+            if (n_id[o] < 0) { n_d[o] = FLT_MAX; n_e[o] = 1; n_l[o] = 0; }   // canonical empty
+        }
+        __syncthreads();
+        for (int i = tid; i < L; i += BLOCK) {
+            s_id[i] = n_id[i]; s_d[i] = n_d[i]; s_e[i] = n_e[i]; s_l[i] = n_l[i];
+        }
+        if (bound && tid == 0) {
+            const int kr = (kstop < L) ? kstop : L;      // see the radius above
+            if (kr > 0 && n_id[kr - 1] >= 0) bound_min(bound + q, n_d[kr - 1]);
+        }
+        if (crowd_frac > 0.f && tid == 0) {
+            const float cov = (s_nbr > 0) ? ((float)s_cov / (float)s_nbr) : 0.f;
+            if (cov >= crowd_frac) {
+                if (++s_crowd_run >= 2) {        // two in a row, not one unlucky step
+                    const unsigned li = (unsigned)s_plin;
+                    s_retired[li >> 5] |= (1u << (li & 31));
+                    ctr[7] += 1;
+                    s_crowd_run = 0;
+                }
+            } else {
+                s_crowd_run = 0;
+            }
+        }
+        if (stall_patience > 0 && tid == 0) {
+            const int kr = (kstop < L) ? kstop : L;      // see the radius above
+            const float bk = (kr > 0 && n_id[kr - 1] >= 0) ? n_d[kr - 1] : FLT_MAX;
+            if (bk < s_best_k) { s_best_k = bk; s_stall = 0; } else { s_stall += 1; }
+        }
+        __syncthreads();
+        // s_stall is shared and read after the barrier, so the break is uniform.
+        if (stall_patience > 0 && s_stall >= stall_patience) {
+            if (tid == 0) ctr[6] = 1;
+            break;
+        }
+    }
+
+    for (int i = tid; i < L; i += BLOCK) {
+        qid[i] = s_id[i]; qd[i] = s_d[i]; qe[i] = s_e[i]; ql[i] = s_l[i];
+    }
+}
+
+template <int TEAM, typename XT>
+__global__ __launch_bounds__(BLOCK, Resident<XT>::BLOCKS)
+void advance_kernel(const XT* __restrict__ X,
+                               const int*   __restrict__ G,
+                               const float* __restrict__ Qv,
+                               int* ids, float* dist, unsigned char* expd,
+                               unsigned char* lin, int* visited, int* counters,
+                               int dim, int D, int J, int L, int H,
+                               int metric, int delta, int max_expansions,
+                               int policy, int V, float stop_eps, int kstop,
+                               int* cache_id, float* cache_d, int Hc, float* bound,
+                               int cache_epoch,
+                               int exclusive, int stall_patience,
+                               float crowd_frac, const int* active,
+                               const int* __restrict__ codes,
+                               const float* __restrict__ alpha,
+                               const float* __restrict__ cmu,
+                               int cwords, float cmargin,
+                               const int* __restrict__ deg, int Dmax,
+                               const float* __restrict__ xscale, int tc4) { advance_body<TEAM, XT, false>(X, G, Qv, ids, dist, expd, lin, visited, counters, dim, D, J, L, H, metric, delta, max_expansions, policy, V, stop_eps, kstop, cache_id, cache_d, Hc, bound, cache_epoch, exclusive, stall_patience, crowd_frac, active, codes, alpha, cmu, cwords, cmargin, deg, Dmax, xscale, tc4); }
+
+// The Tensor Core 4-bit path wants registers more than blocks: at the narrow
+// arm's 12 blocks (40 registers) its tile state spills to the stack, and at 8
+// blocks (64 registers) the search runs 12-36% faster on an A100 while the
+// CUDA-core nib4 path is fastest at 12. So it is its own instantiation.
+#ifndef TC_RESIDENT
+#define TC_RESIDENT 8
+#endif
+template <int TEAM, typename XT>
+__global__ __launch_bounds__(BLOCK, TC_RESIDENT)
+void advance_tc_kernel(const XT* __restrict__ X,
+                               const int*   __restrict__ G,
+                               const float* __restrict__ Qv,
+                               int* ids, float* dist, unsigned char* expd,
+                               unsigned char* lin, int* visited, int* counters,
+                               int dim, int D, int J, int L, int H,
+                               int metric, int delta, int max_expansions,
+                               int policy, int V, float stop_eps, int kstop,
+                               int* cache_id, float* cache_d, int Hc, float* bound,
+                               int cache_epoch,
+                               int exclusive, int stall_patience,
+                               float crowd_frac, const int* active,
+                               const int* __restrict__ codes,
+                               const float* __restrict__ alpha,
+                               const float* __restrict__ cmu,
+                               int cwords, float cmargin,
+                               const int* __restrict__ deg, int Dmax,
+                               const float* __restrict__ xscale, int tc4) { advance_body<TEAM, XT, true>(X, G, Qv, ids, dist, expd, lin, visited, counters, dim, D, J, L, H, metric, delta, max_expansions, policy, V, stop_eps, kstop, cache_id, cache_d, Hc, bound, cache_epoch, exclusive, stall_patience, crowd_frac, active, codes, alpha, cmu, cwords, cmargin, deg, Dmax, xscale, tc4); }
+
+
+// Shared memory a block needs: the query vector, plus the queue and candidate
+// buffers at their actual widths. Must match the carve-up in the kernels.
+// The shared query copy is fp16 for the packed formats and fp32 otherwise;
+// `QShared` in the kernel and this have to agree or the carve-up overruns.
+static inline size_t qbytes(const torch::Tensor& X) {
+    return X.scalar_type() == torch::kByte ? sizeof(short) : sizeof(float);
+}
+
+static inline size_t shmem_init(int dim, int V, size_t qb) {
+    int nsort = 2; while (nsort < V && nsort < MAXD) nsort <<= 1;
+    return (size_t)dim * qb + (size_t)nsort * (4 + 4 + 1);
+}
+// Tensor Core 4-bit expansion: -1 auto, 0 off, 1 int4 MMA, 2 int8 MMA.
+// auto picks what the GPU runs natively (SASS, nvcc 12.8): int4 on sm_80..89,
+// int8 from sm_90 (where ptxas lowers .u4 to two IMMA.U8 plus a dozen ALU ops),
+// and CUDA cores below sm_80, which has neither form. auto also falls back to
+// the CUDA-core path silently when the corpus does not fit the TC path; an
+// explicit mode is an error then.
+static int g_tc4 = -1;
+static void set_tc4(int64_t on) { g_tc4 = (int)on; }
+static int device_sm() {
+    static int sm = -1;
+    if (sm < 0) {
+        int dev = 0; C10_CUDA_CHECK(cudaGetDevice(&dev));
+        cudaDeviceProp p; C10_CUDA_CHECK(cudaGetDeviceProperties(&p, dev));
+        sm = p.major * 10 + p.minor;
+    }
+    return sm;
+}
+static int g_tp2 = -1;                 // fp32/fp16 two-phase TC filter: -1 auto (on), 0 off
+static void set_two_phase(int64_t on) { g_tp2 = (int)on; }
+static void set_code_engine(int64_t e) {
+    const int v = (int)e; C10_CUDA_CHECK(cudaMemcpyToSymbol(d_code_engine, &v, sizeof(int)));
+}
+static void set_cinit(double c) {
+    static float last = -2.f; const float v = (float)c;
+    if (v != last) { C10_CUDA_CHECK(cudaMemcpyToSymbol(d_cinit, &v, sizeof(float))); last = v; }
+}
+static int tc4_auto() { const int sm = device_sm(); return sm < 80 ? 0 : (sm < 90 ? 1 : 2); }
+static int64_t tc4_mode() { return g_tc4 < 0 ? tc4_auto() : g_tc4; }
+static inline size_t shmem_tc4(int dim, int Dmax, int cwords = 0) {
+    int nsort = 2; while (nsort < Dmax && nsort < MAXD) nsort <<= 1;
+    const size_t u4 = (size_t)TC4_ROWS * ((dim >> 3) + 16) * 4;
+    const size_t u8 = (size_t)TC8_COLS * ((dim >> 2) + 8) * 4;
+    const size_t b1 = (size_t)8 * (cwords + 16) * 4;          // two-phase query bit-planes
+    size_t q = u4 > u8 ? u4 : u8; if (b1 > q) q = b1;
+    return 16 + (size_t)nsort * 6 * 4 + q;
+}
+static inline size_t shmem_advance(int dim, int Dmax, int L, size_t qb) {
+    int nsort = 2; while (nsort < Dmax && nsort < MAXD) nsort <<= 1;
+    return (size_t)dim * qb
+         + (size_t)L * (4 + 4 + 1 + 1 + 4 + 4 + 1 + 1)   // s_* and n_*
+         + (size_t)nsort * (4 + 4 + 1)                   // c_*
+         + (size_t)nsort * (4 + 4 + 1);                  // the probe results
+}
+
+#define DISPATCH_T(T, TEAMVAR, KERNEL, GRID, SHMEM, STREAM, XPTR, ...)                 \
+    do {                                                                               \
+        switch (TEAMVAR) {                                                             \
+            case 4:  KERNEL<4,  T><<<GRID, BLOCK, SHMEM, STREAM>>>(XPTR, __VA_ARGS__); break; \
+            case 8:  KERNEL<8,  T><<<GRID, BLOCK, SHMEM, STREAM>>>(XPTR, __VA_ARGS__); break; \
+            case 16: KERNEL<16, T><<<GRID, BLOCK, SHMEM, STREAM>>>(XPTR, __VA_ARGS__); break; \
+            case 32: KERNEL<32, T><<<GRID, BLOCK, SHMEM, STREAM>>>(XPTR, __VA_ARGS__); break; \
+            default: TORCH_CHECK(false, "team_size must be 4, 8, 16 or 32");           \
+        }                                                                              \
+    } while (0)
+
+// X may be fp32 or fp16; everything else is identical and the result differs
+// only by the rounding of the stored vectors.
+#define DISPATCH_TEAM(TEAMVAR, KERNEL, GRID, SHMEM, STREAM, X, XBITS, ...)                    \
+    do {                                                                               \
+        if ((X).scalar_type() == torch::kFloat32)                                      \
+            DISPATCH_T(float, TEAMVAR, KERNEL, GRID, SHMEM, STREAM,                    \
+                       (X).data_ptr<float>(), __VA_ARGS__);                            \
+        else if ((X).scalar_type() == torch::kHalf)                                    \
+            DISPATCH_T(__half, TEAMVAR, KERNEL, GRID, SHMEM, STREAM,                   \
+                       (__half*)(X).data_ptr<at::Half>(), __VA_ARGS__);                \
+        else if ((XBITS) == 4)                                                         \
+            DISPATCH_T(nib4, TEAMVAR, KERNEL, GRID, SHMEM, STREAM,                     \
+                       (nib4*)(X).data_ptr<uint8_t>(), __VA_ARGS__);                   \
+        else if ((XBITS) == 1)                                                         \
+            DISPATCH_T(nib1, TEAMVAR, KERNEL, GRID, SHMEM, STREAM,                     \
+                       (nib1*)(X).data_ptr<uint8_t>(), __VA_ARGS__);                   \
+        else                                                                           \
+            DISPATCH_T(nib2, TEAMVAR, KERNEL, GRID, SHMEM, STREAM,                     \
+                       (nib2*)(X).data_ptr<uint8_t>(), __VA_ARGS__);                   \
+    } while (0)
+
+// The narrow path needs its dequantisation scales, and it is inner product
+// only: for L2 the scale does not factor out of the sum and the stored norm
+// would have to be carried too.
+// A packed row holds 8 / bits values a byte, so the dimension is not the row.
+static int narrow_dim(const torch::Tensor& X, int64_t xbits) {
+    if (X.scalar_type() != torch::kByte) return (int)X.size(1);
+    TORCH_CHECK(xbits == 1 || xbits == 2 || xbits == 4,
+                "a uint8 corpus needs xbits of 1, 2 or 4; got ", xbits);
+    return (int)X.size(1) * (int)(8 / xbits);
+}
+
+static void check_scale(const torch::Tensor& X, const torch::Tensor& xscale,
+                        int dim, int64_t metric, int64_t xbits) {
+    if (X.scalar_type() != torch::kByte) {
+        TORCH_CHECK(xscale.numel() == 0,
+                    "xscale is only for the packed 4-bit corpus");
+        return;
+    }
+    TORCH_CHECK(metric == METRIC_IP,
+                "the packed narrow corpus is inner-product only");
+    TORCH_CHECK(dim % 32 == 0,
+                "a packed corpus needs the dimension a multiple of 32; got ", dim);
+    TORCH_CHECK(xscale.is_cuda() && xscale.scalar_type() == torch::kFloat32 &&
+                xscale.is_contiguous() && xscale.numel() == X.size(0),
+                "xscale: contiguous cuda float32, one per corpus vector");
+}
+
+static void check_common(const torch::Tensor& X, const torch::Tensor& Qv,
+                         const torch::Tensor& ids, const torch::Tensor& dist,
+                         const torch::Tensor& expd, const torch::Tensor& visited,
+                         const torch::Tensor& counters) {
+    TORCH_CHECK(X.is_cuda() && X.is_contiguous() &&
+                (X.scalar_type() == torch::kFloat32 || X.scalar_type() == torch::kHalf ||
+                 X.scalar_type() == torch::kByte),
+                "X: contiguous cuda float32, float16, or uint8 (packed 4-bit)");
+    TORCH_CHECK(Qv.is_cuda() && Qv.scalar_type() == torch::kFloat32 && Qv.is_contiguous(), "Q: contiguous cuda float32");
+    TORCH_CHECK(ids.scalar_type() == torch::kInt32 && ids.is_contiguous(), "ids: contiguous int32");
+    TORCH_CHECK(dist.scalar_type() == torch::kFloat32 && dist.is_contiguous(), "dist: contiguous float32");
+    TORCH_CHECK(expd.scalar_type() == torch::kUInt8 && expd.is_contiguous(), "expanded: contiguous uint8");
+    TORCH_CHECK(visited.scalar_type() == torch::kInt32 && visited.is_contiguous(), "visited: contiguous int32");
+    TORCH_CHECK(counters.scalar_type() == torch::kInt32 && counters.is_contiguous(), "counters: contiguous int32");
+}
+
+void init_states(torch::Tensor X, torch::Tensor Qv, torch::Tensor seeds,
+                 torch::Tensor ids, torch::Tensor dist, torch::Tensor expd,
+                 torch::Tensor lin, torch::Tensor visited, torch::Tensor counters,
+                 int64_t metric, int64_t team_size,
+                 torch::Tensor cache_id, torch::Tensor cache_d, torch::Tensor bound,
+                 int64_t cache_clear, torch::Tensor xscale, int64_t xbits) {
+    check_common(X, Qv, ids, dist, expd, visited, counters);
+    TORCH_CHECK(lin.scalar_type() == torch::kUInt8 && lin.is_contiguous(), "lineage: contiguous uint8");
+    // uint8 X is two 4-bit values per byte, so its row is half the dimension.
+    const int dim = narrow_dim(X, xbits);
+    const int J = ids.size(1), L = ids.size(2), H = visited.size(2);
+    const int V = seeds.dim() == 3 ? (int)seeds.size(2) : 1;
+    check_scale(X, xscale, dim, metric, xbits);
+    TORCH_CHECK(V <= MAXD, "seeds per branch exceed MAXD (the init sort buffer)");
+    TORCH_CHECK(V <= 256, "seeds per branch exceed 256 (lineage is a uint8)");
+    TORCH_CHECK(L <= MAXL, "L exceeds MAXL");
+    TORCH_CHECK((H & (H - 1)) == 0, "visited table size must be a power of two");
+    TORCH_CHECK(counters.size(2) == NCTR, "counters last dim must be NCTR");
+    const int Hc = (cache_id.numel() > 0) ? (int)cache_id.size(1) : 0;
+    const size_t shm = shmem_init(dim, V, qbytes(X));
+    TORCH_CHECK(shm <= 48u * 1024u, "init needs ", shm, " B of shared memory; the "
+                "per-block default is 48 KB. Lower L or the dimension.");
+    // The query index is grid.y, and CUDA caps y at 65535. Without this the
+    // launch fails with "invalid configuration argument", which says nothing
+    // about which limit was hit.
+    TORCH_CHECK(ids.size(0) <= 65535,
+                "batch of ", ids.size(0), " queries exceeds the 65535 the grid's "
+                "y dimension allows; split the batch");
+    dim3 grid(J, ids.size(0));
+    auto stream = at::cuda::getCurrentCUDAStream();
+    DISPATCH_TEAM(team_size, init_kernel, grid, shm, stream,
+                  X, xbits, Qv.data_ptr<float>(), seeds.data_ptr<int>(),
+                  ids.data_ptr<int>(), dist.data_ptr<float>(), expd.data_ptr<unsigned char>(),
+                  lin.data_ptr<unsigned char>(), visited.data_ptr<int>(), counters.data_ptr<int>(),
+                  dim, J, V, L, H, (int)metric,
+                  Hc ? cache_id.data_ptr<int>() : nullptr,
+                  Hc ? cache_d.data_ptr<float>() : nullptr, Hc,
+                  bound.numel() ? bound.data_ptr<float>() : nullptr,
+                  (int)cache_clear,
+                  xscale.numel() ? xscale.data_ptr<float>() : nullptr);
+    C10_CUDA_CHECK(cudaGetLastError());
+}
+
+void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
+             torch::Tensor ids, torch::Tensor dist, torch::Tensor expd,
+             torch::Tensor lin, torch::Tensor visited, torch::Tensor counters,
+             int64_t metric, int64_t team_size, int64_t delta, int64_t max_expansions,
+             int64_t policy, int64_t V_in, double stop_eps, int64_t kstop,
+             torch::Tensor cache_id, torch::Tensor cache_d, torch::Tensor bound,
+             int64_t cache_epoch,
+             int64_t exclusive, int64_t stall_patience, double crowd_frac,
+             torch::Tensor active, torch::Tensor codes, torch::Tensor alpha,
+             torch::Tensor cmu, double code_margin,
+             torch::Tensor deg, int64_t Dmax_in, torch::Tensor xscale,
+             int64_t xbits) {
+    check_common(X, Qv, ids, dist, expd, visited, counters);
+    TORCH_CHECK(lin.scalar_type() == torch::kUInt8 && lin.is_contiguous(), "lineage: contiguous uint8");
+    TORCH_CHECK(G.is_cuda() && G.scalar_type() == torch::kInt32 && G.is_contiguous(), "G: contiguous cuda int32");
+    const int dim = narrow_dim(X, xbits);
+    const int D = G.size(1);
+    const int J = ids.size(1), L = ids.size(2), H = visited.size(2);
+    check_scale(X, xscale, dim, metric, xbits);
+    TORCH_CHECK(D <= MAXD, "graph degree exceeds MAXD");
+    // A per-node degree turns the row width into an upper bound and `Dmax` into
+    // the real one. Everything the kernel sizes -- shared memory, the candidate
+    // sort -- follows Dmax, so a wrong one is a buffer overrun and is refused
+    // here rather than discovered as a wrong answer.
+    int Dmax = D;
+    if (deg.numel()) {
+        TORCH_CHECK(deg.is_cuda() && deg.scalar_type() == torch::kInt32 &&
+                    deg.is_contiguous(), "deg: contiguous cuda int32");
+        TORCH_CHECK(deg.numel() == G.size(0),
+                    "deg has ", deg.numel(), " entries for a graph of ", G.size(0),
+                    " nodes");
+        Dmax = (int)Dmax_in;
+        TORCH_CHECK(Dmax > 0 && Dmax <= D,
+                    "Dmax must be max(deg) and at most the row width ", D,
+                    "; got ", Dmax);
+    }
+    TORCH_CHECK(V_in <= 256, "lineage count exceeds 256 (lineage is a uint8)");
+    TORCH_CHECK(L <= MAXL, "L exceeds MAXL");
+    TORCH_CHECK((H & (H - 1)) == 0, "visited table size must be a power of two");
+    const int Hc = (cache_id.numel() > 0) ? (int)cache_id.size(1) : 0;
+    if (Hc) {
+        TORCH_CHECK(cache_id.scalar_type() == torch::kInt32 && cache_id.is_contiguous() &&
+                    cache_d.scalar_type() == torch::kFloat32 && cache_d.is_contiguous(),
+                    "cache: contiguous int32 / float32");
+        TORCH_CHECK((Hc & (Hc - 1)) == 0, "cache size must be a power of two");
+    }
+    int tc4 = (xbits == 4 && X.scalar_type() == torch::kUInt8) ? (int)tc4_mode() : 0;
+    if (tc4) {
+        const bool fits = dim % 128 == 0 && metric == METRIC_IP && codes.numel() == 0;
+        if (g_tc4 < 0) {
+            if (!fits) tc4 = 0;                       // auto: quietly take the CUDA-core path
+        } else {
+            TORCH_CHECK(device_sm() >= 80, "Tensor Core 4-bit path needs sm_80 or newer");
+            TORCH_CHECK(dim % 128 == 0, "the Tensor Core 4-bit path needs d % 128 == 0");
+            TORCH_CHECK(metric == METRIC_IP, "the Tensor Core 4-bit path is inner product only");
+            TORCH_CHECK(codes.numel() == 0, "the Tensor Core 4-bit path does not take a sign-code filter");
+        }
+    }
+    // fp32/fp16 with sign codes: the two-phase filter, on the Tensor Core kernel.
+    if (!tc4 && codes.numel() && metric == METRIC_IP && g_tp2 != 0 &&
+        (X.scalar_type() == torch::kFloat32 || X.scalar_type() == torch::kHalf))
+        tc4 = 1;
+    const int cw_tc = codes.numel() ? (int)codes.size(1) : 0;
+    const size_t shm = shmem_advance(dim, Dmax, L, qbytes(X)) + (tc4 ? shmem_tc4(dim, Dmax, cw_tc) : 0);
+    TORCH_CHECK(shm <= 48u * 1024u, "advance needs ", shm, " B of shared memory; the "
+                "per-block default is 48 KB. Lower L or the dimension.");
+    const int nact = (int)active.numel();
+    if (nact) {
+        TORCH_CHECK(active.scalar_type() == torch::kInt32 && active.is_contiguous(),
+                    "active: contiguous int32");
+    }
+    int ncode = 0;
+    if (codes.numel()) {
+        TORCH_CHECK(metric == METRIC_IP, "the sign-code filter is written for the "
+                    "normalised inner-product corpora; an unnormalised L2 corpus "
+                    "needs int8 codes and a stored squared norm");
+        TORCH_CHECK(codes.is_cuda() && codes.scalar_type() == torch::kInt32 &&
+                    codes.is_contiguous(), "codes: contiguous cuda int32");
+        TORCH_CHECK(alpha.numel() == codes.size(0) && cmu.numel() == dim,
+                    "codes, alpha and mu must agree with the corpus");
+        ncode = (int)codes.size(1);
+        TORCH_CHECK(ncode * 32 >= dim, "code words do not cover the dimension");
+    }
+    dim3 grid = nact ? dim3(nact, 1) : dim3(J, ids.size(0));
+    auto stream = at::cuda::getCurrentCUDAStream();
+    if (tc4) {
+        DISPATCH_TEAM(team_size, advance_tc_kernel, grid, shm, stream,
+                      X, xbits, G.data_ptr<int>(), Qv.data_ptr<float>(),
+                      ids.data_ptr<int>(), dist.data_ptr<float>(), expd.data_ptr<unsigned char>(),
+                      lin.data_ptr<unsigned char>(), visited.data_ptr<int>(), counters.data_ptr<int>(),
+                      dim, D, J, L, H, (int)metric, (int)delta, (int)max_expansions,
+                      (int)policy, (int)V_in, (float)stop_eps, (int)kstop,
+                      Hc ? cache_id.data_ptr<int>() : nullptr,
+                      Hc ? cache_d.data_ptr<float>() : nullptr, Hc,
+                      bound.numel() ? bound.data_ptr<float>() : nullptr,
+                      (int)cache_epoch, (int)exclusive,
+                      (int)stall_patience, (float)crowd_frac,
+                      nact ? active.data_ptr<int>() : nullptr,
+                      ncode ? codes.data_ptr<int>() : nullptr,
+                      ncode ? alpha.data_ptr<float>() : nullptr,
+                      ncode ? cmu.data_ptr<float>() : nullptr,
+                      ncode, (float)code_margin,
+                      deg.numel() ? deg.data_ptr<int>() : nullptr, Dmax,
+                      xscale.numel() ? xscale.data_ptr<float>() : nullptr, tc4);
+    } else {
+        DISPATCH_TEAM(team_size, advance_kernel, grid, shm, stream,
+                      X, xbits, G.data_ptr<int>(), Qv.data_ptr<float>(),
+                      ids.data_ptr<int>(), dist.data_ptr<float>(), expd.data_ptr<unsigned char>(),
+                      lin.data_ptr<unsigned char>(), visited.data_ptr<int>(), counters.data_ptr<int>(),
+                      dim, D, J, L, H, (int)metric, (int)delta, (int)max_expansions,
+                      (int)policy, (int)V_in, (float)stop_eps, (int)kstop,
+                      Hc ? cache_id.data_ptr<int>() : nullptr,
+                      Hc ? cache_d.data_ptr<float>() : nullptr, Hc,
+                      bound.numel() ? bound.data_ptr<float>() : nullptr,
+                      (int)cache_epoch, (int)exclusive,
+                      (int)stall_patience, (float)crowd_frac,
+                      nact ? active.data_ptr<int>() : nullptr,
+                      ncode ? codes.data_ptr<int>() : nullptr,
+                      ncode ? alpha.data_ptr<float>() : nullptr,
+                      ncode ? cmu.data_ptr<float>() : nullptr,
+                      ncode, (float)code_margin,
+                      deg.numel() ? deg.data_ptr<int>() : nullptr, Dmax,
+                      xscale.numel() ? xscale.data_ptr<float>() : nullptr, tc4);
+    }
+    C10_CUDA_CHECK(cudaGetLastError());
+}
+
+
+// ---------------------------------------------------------------------------
+// Merging the branches of one query into its answer.
+//
+// The Python path did this in six tensor operations -- argsort by id, gather,
+// a shifted comparison for duplicates, masked_fill, topk, gather -- which at
+// batch one cost a fifth of the whole search, because each is a launch over a
+// few hundred elements. One block per query does it in one.
+//
+// Duplicates arise because branches share a distance table: a node two branches
+// both hold was scored once, so its copies carry the same distance, and
+// dropping all but one of them is a dedup and not a choice.
+
+
+// ---------------------------------------------------------------------------
+// The rescore in one launch, one block per query.
+//
+// engine.rerank does it in torch, 256 queries a chunk: a sort for the dedup, a
+// scatter, a top-k by the narrow score, a gather of the fp16 rows, a product,
+// a second top-k -- ten-odd launches a chunk, forty chunks at a batch of 10^4.
+// Measured on MS MARCO 1M at V = 8: 20 ms against the int8 search's own 20.
+// The work itself is 32 fp16 rows a query. Same definition as engine.rerank: a
+// node held by several branches counts once, the `depth` best by the narrow
+// score are rescored against Xf, the k best of those are returned.
+#define RR_BLOCK 128
+#define RR_MAXN  2048
+__device__ __forceinline__ void rr_sort(unsigned long long* key, int n, int tid) {
+    for (int k = 2; k <= n; k <<= 1)
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < n; i += RR_BLOCK) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const bool asc = (i & k) == 0;
+                    const unsigned long long a = key[i], b = key[ixj];
+                    if ((a > b) == asc) { key[i] = b; key[ixj] = a; }
+                }
+            }
+            __syncthreads();
+        }
+}
+// distances are >= 0 for IP on normalised data only up to rounding, so order the
+// float bits monotonically before packing them over the id
+__device__ __forceinline__ unsigned fkey(float f) {
+    const unsigned u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+__global__ void __launch_bounds__(RR_BLOCK)
+rerank_kernel(const int* __restrict__ ids, const float* __restrict__ dist, int n,
+              const __half* __restrict__ Xf, const float* __restrict__ Qv, int dim,
+              int depth, int k, int* __restrict__ out_ids, float* __restrict__ out_d, int mma) {
+    __shared__ unsigned long long key[RR_MAXN];
+    __shared__ float rd[64];
+    __shared__ int   ri[64];
+    const int q = blockIdx.x, tid = threadIdx.x;
+    int np = 1; while (np < n) np <<= 1;
+    // 1) by id, so copies of a node are adjacent; key = id | narrow-dist bits
+    for (int i = tid; i < np; i += RR_BLOCK) {
+        unsigned long long kk = ~0ull;
+        if (i < n) {
+            const int id = ids[(size_t)q * n + i];
+            if (id >= 0) kk = ((unsigned long long)(unsigned)id << 32) | fkey(dist[(size_t)q * n + i]);
+        }
+        key[i] = kk;
+    }
+    __syncthreads();
+    rr_sort(key, np, tid);
+    // 2) keep the first copy of each id (its smallest narrow distance), re-key by
+    //    (distance, id) and sort again: the head is the `depth` best distinct nodes
+    unsigned long long nk[RR_MAXN / RR_BLOCK];
+    #pragma unroll
+    for (int r = 0; r < RR_MAXN / RR_BLOCK; ++r) {
+        const int i = tid + r * RR_BLOCK;
+        nk[r] = ~0ull;
+        if (i < np) {
+            const unsigned long long a = key[i];
+            const bool live = (a != ~0ull) && (i == 0 || (key[i - 1] >> 32) != (a >> 32));
+            if (live) nk[r] = ((a & 0xffffffffull) << 32) | (a >> 32);
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int r = 0; r < RR_MAXN / RR_BLOCK; ++r) {
+        const int i = tid + r * RR_BLOCK;
+        if (i < np) key[i] = nk[r];
+    }
+    __syncthreads();
+    rr_sort(key, np, tid);
+    const int nd = min(depth, min(np, 64));
+    const int wid = tid >> 5, lane = tid & 31;
+    if (mma) {
+    // 3') exact distance on the Tensor Cores: mma.m16n8k16 f16 -> f32, eight head
+    // candidates a warp. A row 0 = fp16(q), row 1 = fp16(q - fp16(q)) -- together
+    // close to the fp32 query -- and B column g = candidate g's fp16 row, which is
+    // already the col-major layout. Lane (g, t) loads one uint4 (dims k0+8t..+7)
+    // and feeds two MMAs: b0/b1 = dims 8t+{0,1}/{2,3}, then {4,5}/{6,7}; a0/a2 of
+    // rows 0 and 1 are the same dims of the query, so both sides agree on k.
+    const int g = lane >> 2, t = lane & 3;
+    const float* qv = Qv + (size_t)q * dim;
+    for (int tile = wid; tile * 8 < nd; tile += RR_BLOCK / 32) {
+        const int c = tile * 8 + g;
+        const unsigned long long a = (c < nd) ? key[c] : ~0ull;
+        const bool ok = (a != ~0ull);
+        const int idc = ok ? (int)(a & 0xffffffffull) : (int)(key[0] & 0xffffffffull);
+        const __half* x = Xf + (size_t)idc * dim;
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int k0 = 0; k0 < dim; k0 += 32) {
+            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(x + k0 + 8 * t));
+            unsigned A[4] = {0u, 0u, 0u, 0u};
+            if (g < 2) {
+                const float4 qa = __ldg(reinterpret_cast<const float4*>(qv + k0 + 8 * t));
+                const float4 qb = __ldg(reinterpret_cast<const float4*>(qv + k0 + 8 * t + 4));
+                const float f[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    __half2 h = __floats2half2_rn(f[2 * j], f[2 * j + 1]);
+                    if (g == 1) h = __floats2half2_rn(f[2 * j] - __low2float(h), f[2 * j + 1] - __high2float(h));
+                    A[j] = *reinterpret_cast<unsigned*>(&h);
+                }
+            }
+            
+#if SWANN_HAS_MMA80
+asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                         : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                         : "r"(A[0]), "r"(0u), "r"(A[1]), "r"(0u), "r"(raw.x), "r"(raw.y));
+#else
+__trap();
+#endif
+
+            
+#if SWANN_HAS_MMA80
+asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                         : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                         : "r"(A[2]), "r"(0u), "r"(A[3]), "r"(0u), "r"(raw.z), "r"(raw.w));
+#else
+__trap();
+#endif
+
+        }
+        // row 0 (lanes 0..3) + row 1 (lanes 4..7): columns 2t, 2t+1
+        const float l0 = __shfl_sync(0xffffffffu, acc[0], 4 + t);
+        const float l1 = __shfl_sync(0xffffffffu, acc[1], 4 + t);
+        if (g == 0) {
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int cc = tile * 8 + 2 * t + h;
+                if (cc < nd) {
+                    const unsigned long long ah = key[cc];
+                    const bool okh = (ah != ~0ull);
+                    rd[cc] = okh ? 1.f - (h ? acc[1] + l1 : acc[0] + l0) : FLT_MAX;
+                    ri[cc] = okh ? (int)(ah & 0xffffffffull) : -1;
+                }
+            }
+        }
+    }
+    } else {
+    // 3) exact distance of the head, one warp a candidate, 16-byte loads
+    for (int c = wid; c < nd; c += RR_BLOCK / 32) {
+        const unsigned long long a = key[c];
+        float acc = 0.f;
+        int id = -1;
+        if (a != ~0ull) {
+            id = (int)(a & 0xffffffffull);
+            const __half* x = Xf + (size_t)id * dim;
+            for (int b = lane * 8; b < dim; b += 256) {
+                const uint4 raw = __ldg(reinterpret_cast<const uint4*>(x + b));
+                const __half2* h = reinterpret_cast<const __half2*>(&raw);
+                const float4 q0 = __ldg(reinterpret_cast<const float4*>(Qv + (size_t)q * dim + b));
+                const float4 q1 = __ldg(reinterpret_cast<const float4*>(Qv + (size_t)q * dim + b + 4));
+                float2 f;
+                f = __half22float2(h[0]); acc += q0.x * f.x + q0.y * f.y;
+                f = __half22float2(h[1]); acc += q0.z * f.x + q0.w * f.y;
+                f = __half22float2(h[2]); acc += q1.x * f.x + q1.y * f.y;
+                f = __half22float2(h[3]); acc += q1.z * f.x + q1.w * f.y;
+            }
+            for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+        }
+        if (lane == 0) { rd[c] = (id >= 0) ? 1.f - acc : FLT_MAX; ri[c] = id; }
+    }
+    }
+    __syncthreads();
+    // 4) k best of the head by exact distance (ties by id), selection in thread 0
+    if (tid == 0) {
+        for (int o = 0; o < k; ++o) {
+            int best = -1;
+            for (int c = 0; c < nd; ++c) {
+                if (ri[c] < 0 || rd[c] == FLT_MAX) continue;
+                if (best < 0 || rd[c] < rd[best] || (rd[c] == rd[best] && ri[c] < ri[best])) best = c;
+            }
+            out_ids[(size_t)q * k + o] = best >= 0 ? ri[best] : -1;
+            out_d[(size_t)q * k + o]   = best >= 0 ? rd[best] : FLT_MAX;
+            if (best >= 0) rd[best] = FLT_MAX;
+        }
+    }
+}
+
+std::vector<at::Tensor> rerank_fused(at::Tensor ids, at::Tensor dist, at::Tensor Xf,
+                                     at::Tensor Qv, int64_t depth, int64_t k, int64_t mma) {
+    TORCH_CHECK(ids.is_cuda() && ids.scalar_type() == at::kInt && ids.dim() == 2, "ids: cuda int32 [Q, n]");
+    TORCH_CHECK(dist.scalar_type() == at::kFloat && dist.sizes() == ids.sizes(), "dist: float [Q, n]");
+    TORCH_CHECK(Xf.scalar_type() == at::kHalf && Xf.is_contiguous(), "Xf: contiguous fp16");
+    TORCH_CHECK(Qv.scalar_type() == at::kFloat && Qv.is_contiguous(), "Qv: contiguous fp32");
+    const int Q = ids.size(0), n = ids.size(1), dim = Xf.size(1);
+    TORCH_CHECK(n <= RR_MAXN, "rerank_fused: at most ", RR_MAXN, " queue entries a query");
+    TORCH_CHECK(depth <= 64 && k <= depth, "rerank_fused: k <= depth <= 64");
+    TORCH_CHECK(dim % 256 == 0, "rerank_fused: d % 256 == 0");
+    ids = ids.contiguous(); dist = dist.contiguous();
+    auto oi = at::empty({Q, k}, ids.options());
+    auto od = at::empty({Q, k}, dist.options());
+    rerank_kernel<<<Q, RR_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
+        ids.data_ptr<int>(), dist.data_ptr<float>(), n,
+        (const __half*)Xf.data_ptr<at::Half>(), Qv.data_ptr<float>(), dim,
+        (int)depth, (int)k, oi.data_ptr<int>(), od.data_ptr<float>(), (int)(mma && device_sm() >= 80));
+    C10_CUDA_CHECK(cudaGetLastError());
+    return {oi, od};
+}
+
+#define MERGE_BLOCK 256
+
+__device__ __forceinline__ bool merge_less(float da, int ia, float db, int ib) {
+    // (distance, id) order, so copies of one id land adjacent
+    return (da < db) || (da == db && ia < ib);
+}
+
+__global__ void merge_branches_kernel(
+        const int* __restrict__ bids,     // (Q, V, kk)
+        const float* __restrict__ bdist,
+        int* __restrict__ out_ids,        // (Q, k)
+        float* __restrict__ out_dist,
+        int V, int kk, int k, int padded) {
+    extern __shared__ char smem_merge[];
+    float* sd = reinterpret_cast<float*>(smem_merge);
+    int*   si = reinterpret_cast<int*>(sd + padded);
+
+    const int q = blockIdx.x;
+    const int n = V * kk;
+    const int base = q * n;
+
+    for (int i = threadIdx.x; i < padded; i += MERGE_BLOCK) {
+        bool real = i < n;
+        int id = real ? bids[base + i] : -1;
+        float d = (real && id >= 0) ? bdist[base + i] : INFINITY;
+        si[i] = (id >= 0) ? id : INT_MAX;   // INT_MAX so invalids sort last
+        sd[i] = d;
+    }
+    __syncthreads();
+
+    // bitonic sort over the padded power of two
+    for (int size = 2; size <= padded; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = threadIdx.x; i < padded; i += MERGE_BLOCK) {
+                int j = i ^ stride;
+                if (j > i) {
+                    bool up = ((i & size) == 0);
+                    bool lt = merge_less(sd[i], si[i], sd[j], si[j]);
+                    if (up != lt) {
+                        float td = sd[i]; sd[i] = sd[j]; sd[j] = td;
+                        int   ti = si[i]; si[i] = si[j]; si[j] = ti;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // a run of equal ids is now contiguous; keep its first element only
+    if (threadIdx.x == 0) {
+        int w = 0;
+        for (int i = 0; i < n && w < k; ++i) {
+            if (si[i] == INT_MAX) break;               // nothing valid left
+            if (i > 0 && si[i] == si[i - 1]) continue; // a copy of the previous
+            out_ids[q * k + w] = si[i];
+            out_dist[q * k + w] = sd[i];
+            ++w;
+        }
+        for (; w < k; ++w) {
+            out_ids[q * k + w] = -1;
+            out_dist[q * k + w] = INFINITY;
+        }
+    }
+}
+
+static inline int next_pow2_int(int x) {
+    int p = 1; while (p < x) p <<= 1; return p;
+}
+
+std::vector<at::Tensor> merge_branches(at::Tensor bids, at::Tensor bdist, int64_t k) {
+    TORCH_CHECK(bids.is_cuda() && bdist.is_cuda(), "merge inputs must be on the GPU");
+    TORCH_CHECK(bids.dim() == 3 && bdist.sizes() == bids.sizes(),
+                "expected (Q, V, kk) for both ids and distances");
+    TORCH_CHECK(bids.scalar_type() == at::kInt, "ids must be int32");
+    TORCH_CHECK(bdist.scalar_type() == at::kFloat, "distances must be float32");
+    bids = bids.contiguous(); bdist = bdist.contiguous();
+    const int Q = (int)bids.size(0), V = (int)bids.size(1), kk = (int)bids.size(2);
+    const int n = V * kk, padded = next_pow2_int(n);
+    TORCH_CHECK(k > 0 && k <= n, "k must be in 1..V*kk");
+    const size_t shm = (size_t)padded * (sizeof(float) + sizeof(int));
+    TORCH_CHECK(shm <= 48u * 1024u, "merge needs ", shm, " B of shared memory for ",
+                n, " candidates; lower V or the per-branch k");
+
+    auto oi = at::empty({Q, (int64_t)k}, bids.options());
+    auto od = at::empty({Q, (int64_t)k}, bdist.options());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    merge_branches_kernel<<<Q, MERGE_BLOCK, shm, stream>>>(
+        bids.data_ptr<int>(), bdist.data_ptr<float>(),
+        oi.data_ptr<int>(), od.data_ptr<float>(), V, kk, (int)k, padded);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {oi, od};
+}
+
+
+
+// Which limit actually caps the kernel's residency, reported by the driver
+// rather than inferred. The background section's claim that the fp32 query
+// vector is the occupancy budget is a claim about *which* of three limits binds
+// -- threads (1536 / BLOCK), shared memory (the SM's carveout / shmem_advance)
+// or registers (regs_per_SM / (numRegs * BLOCK)) -- and only
+// cudaOccupancyMaxActiveBlocksPerMultiprocessor settles it.
+static std::vector<int64_t> occupancy(int64_t dim, int64_t Dmax, int64_t L,
+                                      int64_t team_size, int64_t xbits,
+                                      const std::string& dtype) {
+    const size_t shm = shmem_advance((int)dim, (int)Dmax, (int)L,
+        (dtype == "float" || dtype == "half") ? sizeof(float) : sizeof(short));
+    const void* fn = nullptr;
+#define PICK(T)                                                                \
+    switch (team_size) {                                                       \
+        case 4:  fn = (const void*)advance_kernel<4,  T>; break;               \
+        case 8:  fn = (const void*)advance_kernel<8,  T>; break;               \
+        case 16: fn = (const void*)advance_kernel<16, T>; break;               \
+        case 32: fn = (const void*)advance_kernel<32, T>; break;               \
+        default: TORCH_CHECK(false, "team_size must be 4, 8, 16 or 32");       \
+    }
+    if (dtype == "float")       { PICK(float) }
+    else if (dtype == "half")   { PICK(__half) }
+    else if (xbits == 4)        { PICK(nib4) }
+    else if (xbits == 1)        { PICK(nib1) }
+    else                        { PICK(nib2) }
+#undef PICK
+    cudaFuncAttributes at{};
+    C10_CUDA_CHECK(cudaFuncGetAttributes(&at, fn));
+    int blocks = 0;
+    C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &blocks, fn, BLOCK, shm));
+    int dev = 0; C10_CUDA_CHECK(cudaGetDevice(&dev));
+    int smem_per_sm = 0, thr_per_sm = 0, regs_per_sm = 0, nsm = 0;
+    C10_CUDA_CHECK(cudaDeviceGetAttribute(&smem_per_sm,
+        cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
+    C10_CUDA_CHECK(cudaDeviceGetAttribute(&thr_per_sm,
+        cudaDevAttrMaxThreadsPerMultiProcessor, dev));
+    C10_CUDA_CHECK(cudaDeviceGetAttribute(&regs_per_sm,
+        cudaDevAttrMaxRegistersPerMultiprocessor, dev));
+    C10_CUDA_CHECK(cudaDeviceGetAttribute(&nsm,
+        cudaDevAttrMultiProcessorCount, dev));
+    const int64_t by_threads = thr_per_sm / BLOCK;
+    const int64_t by_regs = at.numRegs > 0
+        ? regs_per_sm / ((int64_t)at.numRegs * BLOCK) : 0;
+    const int64_t by_shm = (shm + at.sharedSizeBytes) > 0
+        ? (int64_t)(smem_per_sm / (shm + at.sharedSizeBytes)) : 0;
+    return {blocks, by_threads, by_shm, by_regs, (int64_t)at.numRegs,
+            (int64_t)at.sharedSizeBytes, (int64_t)shm, (int64_t)at.localSizeBytes,
+            (int64_t)smem_per_sm, (int64_t)nsm, BLOCK};
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
+    mod.def("init_states", &init_states, "initialise per-branch search states");
+    mod.def("advance",     &advance,     "advance each branch by delta expansions");
+    mod.def("rerank_fused", &rerank_fused, "dedup + narrow top-depth + fp16 rescore + top-k, one block per query");
+    mod.def("set_tc4",     &set_tc4,     "4-bit expansion on Tensor Cores: -1 auto, 0 off, 1 int4 MMA (native sm_80-89), 2 int8 MMA (native sm_80+)");
+    mod.def("set_two_phase", &set_two_phase, "fp32/fp16 sign-code filter as two-phase TC expansion: -1 auto (on), 0 the one-phase CUDA-core filter");
+    mod.def("set_code_engine", &set_code_engine, "two-phase code estimate: 0 binary MMA where available, 1 CUDA-core popc");
+    mod.def("set_cinit", &set_cinit, "provisional-radius slack for a branch's first expansion; < 0 disables");
+    mod.def("tc4_mode",    &tc4_mode,    "the 4-bit Tensor Core mode in effect on this GPU (auto resolved)");
+    mod.def("merge_branches", &merge_branches,
+            "dedup by id and take the k nearest, one block per query");
+    mod.def("occupancy", &occupancy,
+            "blocks/SM and which of threads, shared memory or registers caps it");
+}

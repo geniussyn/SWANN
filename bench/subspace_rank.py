@@ -40,8 +40,8 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gpuann import select_a                                          # noqa: E402
-from gpuann.pools import load_pool                                   # noqa: E402
+from swann import select_a                                          # noqa: E402
+from swann.pools import load_pool                                   # noqa: E402
 
 
 def nearest_pool_to_answers(X, Vp, gt, ip, chunk=4096):
@@ -127,7 +127,7 @@ def fit_alpha(S, B, tgt, V, steps, lr, tau, verbose=False):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
     ap.add_argument("--k", type=int, default=10)
     ap.add_argument("--V", type=int, nargs="+", default=[8, 16])
     ap.add_argument("--r", type=int, nargs="+", default=[0, 8, 16, 32, 64, 128, 256, 512])

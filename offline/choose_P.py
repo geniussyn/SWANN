@@ -52,7 +52,7 @@ varies 8% across a 16x range of P), so landing one ladder step off costs a few
 percent.
 
 Why queries cannot be simulated. The obvious trick -- hold out M corpus
-documents and use each as a stand-in query, as `gpuann/graph_build.py` does for
+documents and use each as a stand-in query, as `swann/graph_build.py` does for
 the fragmentation index -- does not work for this, and the reason is worth
 recording because it is not obvious and it looks like it works. Document
 stand-ins are not easier because their answers are less fragmented: measured on
@@ -70,8 +70,8 @@ the search returns it as its own nearest neighbour while its ground truth
 excludes it, and recall comes out as exactly 0.9000 for every configuration --
 nine of ten, every time. That is not a result.)
 
-    python offline/choose_P.py --data /dev/shm/gpuann/openai-3072
-    python offline/choose_P.py --data /dev/shm/gpuann/msmarco-1m --validate val
+    python offline/choose_P.py --data /dev/shm/swann/openai-3072
+    python offline/choose_P.py --data /dev/shm/swann/msmarco-1m --validate val
 """
 import argparse, json, time
 from pathlib import Path
@@ -81,7 +81,7 @@ import torch
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gpuann import engine, select_a                                 # noqa: E402
+from swann import engine, select_a                                 # noqa: E402
 
 LADDER = [2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144]
 SHARE_CAP = 0.20        # of selection + search; the point where a larger P starts

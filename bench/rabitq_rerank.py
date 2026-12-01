@@ -45,7 +45,7 @@ def rescore(ids, Xf, Qg, k, ip, chunk=256):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
     ap.add_argument("--split", default="val")
     ap.add_argument("--nq", type=int, default=2000)
     ap.add_argument("--k", type=int, default=10)

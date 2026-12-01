@@ -80,7 +80,7 @@ def components(labels_reach):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m-100k"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m-100k"))
     ap.add_argument("--graph", default="G.npy")
     ap.add_argument("--split", default="val")
     ap.add_argument("--h", type=int, default=2)

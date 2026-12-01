@@ -25,7 +25,7 @@ import torch
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gpuann import engine                                            # noqa: E402
+from swann import engine                                            # noqa: E402
 
 
 def seed_masks(Xg, Gg, Qg, pool, gt, k, L, B, team=32, qchunk=128):
@@ -74,7 +74,7 @@ def dp_oracle(masks, k, E_list, device="cuda"):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m-100k"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m-100k"))
     ap.add_argument("--split", default="val", choices=["val", "test"])
     ap.add_argument("--k", type=int, default=10)
     ap.add_argument("--graph", default="G.npy", help="graph file inside --data")
@@ -95,7 +95,7 @@ def main():
         Q, gt = Q[: a.nq], gt[: a.nq]
     Xg = torch.from_numpy(X).cuda(); Gg = torch.from_numpy(G).cuda(); Qg = torch.from_numpy(Q).cuda()
 
-    from gpuann.pools import load_pool
+    from swann.pools import load_pool
     pool = load_pool(a.data, a.pool, a.P)
 
     masks = seed_masks(Xg, Gg, Qg, pool, gt, a.k, a.L, a.B, qchunk=a.qchunk)

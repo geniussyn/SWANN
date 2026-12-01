@@ -8,11 +8,11 @@ at the batch sizes where it collects its throughput.
 import argparse, json, time
 from pathlib import Path
 import numpy as np, torch, sys
-sys.path.insert(0, "/root/gpuann")
-from gpuann import engine, select_a
+sys.path.insert(0, "/root/swann")
+from swann import engine, select_a
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
 ap.add_argument("--nq", type=int, nargs="+", default=[250, 1000, 2000])
 ap.add_argument("--k", type=int, default=10)
 ap.add_argument("--slice", type=int, default=65536)

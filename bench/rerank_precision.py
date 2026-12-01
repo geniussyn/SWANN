@@ -23,7 +23,7 @@ import torch
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gpuann import engine, select_a                                 # noqa: E402
+from swann import engine, select_a                                 # noqa: E402
 
 
 def recall_at_k(got, gt):
@@ -58,7 +58,7 @@ def dequantised(X, bits, rot, chunk=200_000):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
     ap.add_argument("--graph", default="G_ptf32.npy")
     ap.add_argument("--V", type=int, default=32)
     ap.add_argument("--L", type=int, default=16)

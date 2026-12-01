@@ -53,13 +53,13 @@ survives is the reaching part.
 import argparse, json, time
 from pathlib import Path
 import numpy as np, torch, sys
-sys.path.insert(0, "/root/gpuann")
+sys.path.insert(0, "/root/swann")
 sys.path.insert(0, "/tmp/claude-0/-root/a2eabd91-bea7-4fb1-82ca-594f77dd2072/scratchpad")
-from gpuann import engine, select_a
+from swann import engine, select_a
 from quantbits import quantise, recall_at_k
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
 ap.add_argument("--graph", default="G_ptf32.npy")
 ap.add_argument("--L", type=int, default=16)
 ap.add_argument("--V", type=int, default=32)

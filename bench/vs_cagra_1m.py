@@ -51,9 +51,9 @@ is slower than brute force, and SWANN is the only one of the three that is not.
 import argparse, json, time
 from pathlib import Path
 import numpy as np, torch, sys
-sys.path.insert(0, "/root/gpuann")
-from gpuann import engine, select_a
-from gpuann.pools import load_pool
+sys.path.insert(0, "/root/swann")
+from swann import engine, select_a
+from swann.pools import load_pool
 
 
 def recall_at_k(got, gt):
@@ -80,7 +80,7 @@ def time_at(front, rc):
 
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
 ap.add_argument("--graph", default="G_ptf32.npy")
 ap.add_argument("--Ps", type=int, nargs="+", default=[4096, 0],
                 help="0 means the catalogue offline/choose_P.py wrote (pool_auto)")

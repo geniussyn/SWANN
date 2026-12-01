@@ -11,7 +11,7 @@ Each graph is read off its own frontier rather than at one point, because the
 binding knob is not the same for every graph: at V=32 recall saturates by L=64
 and by B=128, and what moves it after that is `eps`, the retirement slack.
 
-    python bench/graph_head_to_head.py --data /dev/shm/gpuann/msmarco-1m \
+    python bench/graph_head_to_head.py --data /dev/shm/swann/msmarco-1m \
         --graphs G_ptf32.npy G_cagra_d64.npy --epss 0.05 0.15 0.30
 """
 import argparse, json, time
@@ -22,8 +22,8 @@ import torch
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gpuann import engine, select_a                                 # noqa: E402
-from gpuann.pools import load_pool                                  # noqa: E402
+from swann import engine, select_a                                 # noqa: E402
+from swann.pools import load_pool                                  # noqa: E402
 
 
 def recall_at_k(got, gt):
@@ -34,7 +34,7 @@ def recall_at_k(got, gt):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
     ap.add_argument("--graphs", nargs="+", required=True,
                     help="graph files inside --data, each searched identically")
     ap.add_argument("--epss", type=float, nargs="+", default=[0.05, 0.15, 0.30],

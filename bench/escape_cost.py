@@ -17,7 +17,7 @@ The question is not whether budget works. It does, slowly. The question is what
 fraction of the evaluations it buys are spent on territory that holds no answer,
 and that is the gap between the two curves.
 
-    python bench/escape_cost.py --data /dev/shm/gpuann/msmarco-1m
+    python bench/escape_cost.py --data /dev/shm/swann/msmarco-1m
 """
 import argparse, json, sys, time
 from pathlib import Path
@@ -26,7 +26,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gpuann import engine, select_a                                 # noqa: E402
+from swann import engine, select_a                                 # noqa: E402
 
 
 def reached(got, frag, k):
@@ -46,7 +46,7 @@ def reached(got, frag, k):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
     ap.add_argument("--graph", default="G_d64.npy")
     ap.add_argument("--split", default="test")
     ap.add_argument("--k", type=int, default=10)

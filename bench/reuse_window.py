@@ -8,12 +8,12 @@ and the reuse that is left is that work over the distinct nodes it names.
 import argparse, json
 from pathlib import Path
 import numpy as np, torch, sys
-sys.path.insert(0, "/root/gpuann")
-from gpuann import engine, select_a
-from gpuann.pools import load_pool
+sys.path.insert(0, "/root/swann")
+from swann import engine, select_a
+from swann.pools import load_pool
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
 ap.add_argument("--graph", default="G_ptf32.npy")
 ap.add_argument("--L", type=int, default=16)
 ap.add_argument("--V", type=int, default=32)

@@ -14,7 +14,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gpuann import engine, refcpu                                   # noqa: E402
+from swann import engine, refcpu                                   # noqa: E402
 
 DEV = "cuda"
 TEAMS = (4, 8, 16, 32)

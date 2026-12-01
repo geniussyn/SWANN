@@ -1,6 +1,6 @@
 # SWANN — algorithms and architecture
 
-*(package and directory are still `gpuann`.)*
+*(package and directory are still `swann`.)*
 
 Every design choice named here was settled by a measurement, and the number that
 settled it is quoted next to it. `README.md` has the full tables; this file is
@@ -43,7 +43,7 @@ X  (fp32; fp16 is an ablation)
 └─ diagnostics: phi_h, phi-hat_1, H0 oracle, hard_decile
 ```
 
-The search engine is one CUDA translation unit (`gpuann/csrc/local_search.cu`)
+The search engine is one CUDA translation unit (`swann/csrc/local_search.cu`)
 with two entry points, `init_states` and `advance`. All state is in
 caller-owned tensors, so a search can be stopped, inspected and resumed, and a
 Python reference can be compared to it line for line.

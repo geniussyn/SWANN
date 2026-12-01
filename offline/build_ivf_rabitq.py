@@ -59,7 +59,7 @@ def random_rotation(D, device, seed=0):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m-100k"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m-100k"))
     ap.add_argument("--lists", type=int, default=0, help="0 = 2*sqrt(n)")
     ap.add_argument("--iters", type=int, default=25)
     ap.add_argument("--seed", type=int, default=0)

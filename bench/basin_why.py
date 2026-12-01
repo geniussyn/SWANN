@@ -31,8 +31,8 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gpuann import engine, select_a                                  # noqa: E402
-from gpuann.pools import load_pool                                   # noqa: E402
+from swann import engine, select_a                                  # noqa: E402
+from swann.pools import load_pool                                   # noqa: E402
 from bench.basin_coverage import climb                               # noqa: E402
 
 
@@ -102,7 +102,7 @@ def cell(data, graph, pool, P, nq, M, k, Vs, device="cuda"):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--root", type=Path, default=Path("/dev/shm/gpuann"))
+    ap.add_argument("--root", type=Path, default=Path("/dev/shm/swann"))
     ap.add_argument("--nq", type=int, default=600)
     ap.add_argument("--M", type=int, default=64)
     ap.add_argument("--k", type=int, default=10)

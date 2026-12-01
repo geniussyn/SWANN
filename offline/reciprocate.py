@@ -14,7 +14,7 @@ free slot therefore costs no memory at all. It costs work, because the kernel
 bounds an expansion by deg[p], and that is what has to be measured rather than
 assumed.
 
-    python offline/reciprocate.py --data /dev/shm/gpuann/msmarco-1m \
+    python offline/reciprocate.py --data /dev/shm/swann/msmarco-1m \
         --graph G_d64.npy --out G_recip.npy
 """
 import argparse, time
@@ -43,7 +43,7 @@ def edge_lengths(X, G, chunk=20000):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", type=Path, default=Path("/dev/shm/gpuann/msmarco-1m"))
+    ap.add_argument("--data", type=Path, default=Path("/dev/shm/swann/msmarco-1m"))
     ap.add_argument("--graph", default="G_d64.npy")
     ap.add_argument("--out", default="G_recip.npy")
     ap.add_argument("--budget", type=float, default=1.0,

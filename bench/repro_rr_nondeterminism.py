@@ -71,7 +71,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gpuann import engine                                           # noqa: E402
+from swann import engine                                           # noqa: E402
 
 
 def toy(n=2000, d=64, deg=64, seed=23):

@@ -22,7 +22,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", nargs="+",
                     default=["msmarco-1m", "gist-960", "glove-100"])
-    ap.add_argument("--root", type=Path, default=Path("/dev/shm/gpuann"))
+    ap.add_argument("--root", type=Path, default=Path("/dev/shm/swann"))
     ap.add_argument("--graph", default="G_d64.npy")
     ap.add_argument("--k", type=int, default=10)
     ap.add_argument("--nq", type=int, default=300)

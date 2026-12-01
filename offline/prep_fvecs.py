@@ -57,7 +57,7 @@ def main():
     ap.add_argument("--out", type=Path, default=None)
     a = ap.parse_args()
 
-    out = a.out or Path("/dev/shm/gpuann") / a.name
+    out = a.out or Path("/dev/shm/swann") / a.name
     out.mkdir(parents=True, exist_ok=True)
     n_all, d0 = fvecs_shape(a.base)
     nq_all, dq = fvecs_shape(a.queries)

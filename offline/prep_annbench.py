@@ -45,7 +45,7 @@ def main():
 
     name = a.name or a.h5.stem
     metric = a.metric or ("ip" if "angular" in a.h5.name else "l2")
-    out = a.out or Path("/dev/shm/gpuann") / name
+    out = a.out or Path("/dev/shm/swann") / name
     out.mkdir(parents=True, exist_ok=True)
 
     with h5py.File(a.h5, "r") as f:
