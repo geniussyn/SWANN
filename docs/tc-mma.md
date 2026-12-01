@@ -122,6 +122,32 @@ Caveats:
 The decode work per candidate grows with d, so removing it pays more at the paper's 3072/4096-d corpora than at 1024. Correctness at d = 4096 was checked the same way as at d = 1024: the integer formula matches on 38k entries (max err 2.9e-5), and recall after the rescore is 0.9983 in all three modes.
 
 
+
+**MS MARCO with Qwen3-Embedding-8B (d = 4096), real queries** (A100):
+- **Corpus:** BEIR MS MARCO passages, 1M documents (all 7,433 dev-relevant passages plus a uniform sample).
+- **Queries:** the 6,980 real dev queries, encoded with the retrieval instruction and submitted as one batch.
+- **Graph:** G_d64.
+- **CAGRA:** cuVS fp16 with its own graph, swept over itopk ≤ 512 (cuVS aborted above that).
+- **Times** include every stage.
+
+| recall@10 | CAGRA fp16 | SWANN fp16 (orig) | SWANN fp16 two-phase + TC | SWANN 4-bit (CUDA cores) | SWANN 4-bit + int8 TC |
+|---|---:|---:|---:|---:|---:|
+| 0.95 | 113k | 144k (1.3x) | 448k (4.0x) | 268k | 481k (4.3x) |
+| 0.99 | 11.7k | 84k (7.2x) | 268k (22.9x) | 140k | 259k (22.2x) |
+| 0.994 (CAGRA's max) | 7.4k | 58k (7.7x) | 170k (22.9x) | 89k | 162k (21.9x) |
+
+Ratios in parentheses are against CAGRA.
+
+Why the ratios to CAGRA are larger here than in the draft:
+- Real queries are out of distribution for a passage graph: short questions with an instruction prefix.
+- CAGRA's single-entry search saturates at recall 0.994 and falls below 10k QPS above recall 0.99.
+- SWANN's V seeds near the query largely avoid this.
+- With documents as queries, as in the draft, the gap is much smaller (draft: 2.41x at 0.99 on MS MARCO-Q).
+
+Within SWANN, the Tensor Cores give:
+- 1.8–2.3x on the 4-bit path;
+- 3x on the fp16 path, where most of the gain is `cinit` cutting exact evaluations at d = 4096.
+
 ## Running on other GPUs
 
 Both Tensor Core paths build and run from sm_70 up. The extension is compiled
