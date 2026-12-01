@@ -616,11 +616,22 @@ __global__ void init_kernel(const XT* __restrict__ X,
 // and feeds them to two MMAs; A uses the same permutation, so every MMA pairs the
 // same dimensions on both sides. Needs d % 128 == 0.
 #define TC4_ROWS 4
+// The integer and f16 m16n8k* MMAs used below exist from sm_80. Below that they
+// compile to a trap, and the host never selects a path that reaches them.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#define GPUANN_HAS_MMA80 0
+#else
+#define GPUANN_HAS_MMA80 1
+#endif
 __device__ __forceinline__ void mma_u4(int* c, unsigned a0, unsigned a2, unsigned b0, unsigned b1) {
+#if !GPUANN_HAS_MMA80
+    __trap();
+#else
     asm volatile("mma.sync.aligned.m16n8k64.row.col.s32.u4.u4.s32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0), "r"(b1));
+#endif
 }
 // One warp, 8 candidates k_v[base..base+8). On return lanes 0..3 hold, for the
 // candidates base+2t and base+2t+1, the four row sums in r[0..3] and r[4..7].
@@ -661,10 +672,14 @@ __device__ __forceinline__ void tc4_tile(const unsigned char* __restrict__ X, in
 #define TC8_COLS 3
 __device__ __forceinline__ void mma_u8(int* c, unsigned a0, unsigned a1, unsigned a2, unsigned a3,
                                        unsigned b0, unsigned b1) {
+#if !GPUANN_HAS_MMA80
+    __trap();
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.u8.s32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 // One warp, 16 candidates k_v[base..base+16). On return lanes with t == 0 hold,
 // for candidate base+g: r[0] = high-plane sum, r[1] = sum n, r[2] = low-plane sum;
@@ -1325,8 +1340,25 @@ static inline size_t shmem_init(int dim, int V, size_t qb) {
     int nsort = 2; while (nsort < V && nsort < MAXD) nsort <<= 1;
     return (size_t)dim * qb + (size_t)nsort * (4 + 4 + 1);
 }
-static int g_tc4 = 0;                  // Tensor Core 4-bit expansion, set from Python
+// Tensor Core 4-bit expansion: -1 auto, 0 off, 1 int4 MMA, 2 int8 MMA.
+// auto picks what the GPU runs natively (SASS, nvcc 12.8): int4 on sm_80..89,
+// int8 from sm_90 (where ptxas lowers .u4 to two IMMA.U8 plus a dozen ALU ops),
+// and CUDA cores below sm_80, which has neither form. auto also falls back to
+// the CUDA-core path silently when the corpus does not fit the TC path; an
+// explicit mode is an error then.
+static int g_tc4 = -1;
 static void set_tc4(int64_t on) { g_tc4 = (int)on; }
+static int device_sm() {
+    static int sm = -1;
+    if (sm < 0) {
+        int dev = 0; C10_CUDA_CHECK(cudaGetDevice(&dev));
+        cudaDeviceProp p; C10_CUDA_CHECK(cudaGetDeviceProperties(&p, dev));
+        sm = p.major * 10 + p.minor;
+    }
+    return sm;
+}
+static int tc4_auto() { const int sm = device_sm(); return sm < 80 ? 0 : (sm < 90 ? 1 : 2); }
+static int64_t tc4_mode() { return g_tc4 < 0 ? tc4_auto() : g_tc4; }
 static inline size_t shmem_tc4(int dim, int Dmax) {
     int nsort = 2; while (nsort < Dmax && nsort < MAXD) nsort <<= 1;
     const size_t u4 = (size_t)TC4_ROWS * ((dim >> 3) + 16) * 4;
@@ -1505,11 +1537,17 @@ void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
                     "cache: contiguous int32 / float32");
         TORCH_CHECK((Hc & (Hc - 1)) == 0, "cache size must be a power of two");
     }
-    const int tc4 = (xbits == 4 && X.scalar_type() == torch::kUInt8) ? g_tc4 : 0;
+    int tc4 = (xbits == 4 && X.scalar_type() == torch::kUInt8) ? (int)tc4_mode() : 0;
     if (tc4) {
-        TORCH_CHECK(dim % 128 == 0, "the Tensor Core 4-bit path needs d % 128 == 0");
-        TORCH_CHECK(metric == METRIC_IP, "the Tensor Core 4-bit path is inner product only");
-        TORCH_CHECK(codes.numel() == 0, "the Tensor Core 4-bit path does not take a sign-code filter");
+        const bool fits = dim % 128 == 0 && metric == METRIC_IP && codes.numel() == 0;
+        if (g_tc4 < 0) {
+            if (!fits) tc4 = 0;                       // auto: quietly take the CUDA-core path
+        } else {
+            TORCH_CHECK(device_sm() >= 80, "Tensor Core 4-bit path needs sm_80 or newer");
+            TORCH_CHECK(dim % 128 == 0, "the Tensor Core 4-bit path needs d % 128 == 0");
+            TORCH_CHECK(metric == METRIC_IP, "the Tensor Core 4-bit path is inner product only");
+            TORCH_CHECK(codes.numel() == 0, "the Tensor Core 4-bit path does not take a sign-code filter");
+        }
     }
     const size_t shm = shmem_advance(dim, Dmax, L, qbytes(X)) + (tc4 ? shmem_tc4(dim, Dmax) : 0);
     TORCH_CHECK(shm <= 48u * 1024u, "advance needs ", shm, " B of shared memory; the "
@@ -1624,7 +1662,7 @@ __device__ __forceinline__ unsigned fkey(float f) {
 __global__ void __launch_bounds__(RR_BLOCK)
 rerank_kernel(const int* __restrict__ ids, const float* __restrict__ dist, int n,
               const __half* __restrict__ Xf, const float* __restrict__ Qv, int dim,
-              int depth, int k, int* __restrict__ out_ids, float* __restrict__ out_d) {
+              int depth, int k, int* __restrict__ out_ids, float* __restrict__ out_d, int mma) {
     __shared__ unsigned long long key[RR_MAXN];
     __shared__ float rd[64];
     __shared__ int   ri[64];
@@ -1663,8 +1701,76 @@ rerank_kernel(const int* __restrict__ ids, const float* __restrict__ dist, int n
     __syncthreads();
     rr_sort(key, np, tid);
     const int nd = min(depth, min(np, 64));
-    // 3) exact distance of the head, one warp a candidate, 16-byte loads
     const int wid = tid >> 5, lane = tid & 31;
+    if (mma) {
+    // 3') exact distance on the Tensor Cores: mma.m16n8k16 f16 -> f32, eight head
+    // candidates a warp. A row 0 = fp16(q), row 1 = fp16(q - fp16(q)) -- together
+    // close to the fp32 query -- and B column g = candidate g's fp16 row, which is
+    // already the col-major layout. Lane (g, t) loads one uint4 (dims k0+8t..+7)
+    // and feeds two MMAs: b0/b1 = dims 8t+{0,1}/{2,3}, then {4,5}/{6,7}; a0/a2 of
+    // rows 0 and 1 are the same dims of the query, so both sides agree on k.
+    const int g = lane >> 2, t = lane & 3;
+    const float* qv = Qv + (size_t)q * dim;
+    for (int tile = wid; tile * 8 < nd; tile += RR_BLOCK / 32) {
+        const int c = tile * 8 + g;
+        const unsigned long long a = (c < nd) ? key[c] : ~0ull;
+        const bool ok = (a != ~0ull);
+        const int idc = ok ? (int)(a & 0xffffffffull) : (int)(key[0] & 0xffffffffull);
+        const __half* x = Xf + (size_t)idc * dim;
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int k0 = 0; k0 < dim; k0 += 32) {
+            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(x + k0 + 8 * t));
+            unsigned A[4] = {0u, 0u, 0u, 0u};
+            if (g < 2) {
+                const float4 qa = __ldg(reinterpret_cast<const float4*>(qv + k0 + 8 * t));
+                const float4 qb = __ldg(reinterpret_cast<const float4*>(qv + k0 + 8 * t + 4));
+                const float f[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    __half2 h = __floats2half2_rn(f[2 * j], f[2 * j + 1]);
+                    if (g == 1) h = __floats2half2_rn(f[2 * j] - __low2float(h), f[2 * j + 1] - __high2float(h));
+                    A[j] = *reinterpret_cast<unsigned*>(&h);
+                }
+            }
+            
+#if GPUANN_HAS_MMA80
+asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                         : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                         : "r"(A[0]), "r"(0u), "r"(A[1]), "r"(0u), "r"(raw.x), "r"(raw.y));
+#else
+__trap();
+#endif
+
+            
+#if GPUANN_HAS_MMA80
+asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                         : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                         : "r"(A[2]), "r"(0u), "r"(A[3]), "r"(0u), "r"(raw.z), "r"(raw.w));
+#else
+__trap();
+#endif
+
+        }
+        // row 0 (lanes 0..3) + row 1 (lanes 4..7): columns 2t, 2t+1
+        const float l0 = __shfl_sync(0xffffffffu, acc[0], 4 + t);
+        const float l1 = __shfl_sync(0xffffffffu, acc[1], 4 + t);
+        if (g == 0) {
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int cc = tile * 8 + 2 * t + h;
+                if (cc < nd) {
+                    const unsigned long long ah = key[cc];
+                    const bool okh = (ah != ~0ull);
+                    rd[cc] = okh ? 1.f - (h ? acc[1] + l1 : acc[0] + l0) : FLT_MAX;
+                    ri[cc] = okh ? (int)(ah & 0xffffffffull) : -1;
+                }
+            }
+        }
+    }
+    } else {
+    // 3) exact distance of the head, one warp a candidate, 16-byte loads
     for (int c = wid; c < nd; c += RR_BLOCK / 32) {
         const unsigned long long a = key[c];
         float acc = 0.f;
@@ -1687,6 +1793,7 @@ rerank_kernel(const int* __restrict__ ids, const float* __restrict__ dist, int n
         }
         if (lane == 0) { rd[c] = (id >= 0) ? 1.f - acc : FLT_MAX; ri[c] = id; }
     }
+    }
     __syncthreads();
     // 4) k best of the head by exact distance (ties by id), selection in thread 0
     if (tid == 0) {
@@ -1704,7 +1811,7 @@ rerank_kernel(const int* __restrict__ ids, const float* __restrict__ dist, int n
 }
 
 std::vector<at::Tensor> rerank_fused(at::Tensor ids, at::Tensor dist, at::Tensor Xf,
-                                     at::Tensor Qv, int64_t depth, int64_t k) {
+                                     at::Tensor Qv, int64_t depth, int64_t k, int64_t mma) {
     TORCH_CHECK(ids.is_cuda() && ids.scalar_type() == at::kInt && ids.dim() == 2, "ids: cuda int32 [Q, n]");
     TORCH_CHECK(dist.scalar_type() == at::kFloat && dist.sizes() == ids.sizes(), "dist: float [Q, n]");
     TORCH_CHECK(Xf.scalar_type() == at::kHalf && Xf.is_contiguous(), "Xf: contiguous fp16");
@@ -1719,7 +1826,7 @@ std::vector<at::Tensor> rerank_fused(at::Tensor ids, at::Tensor dist, at::Tensor
     rerank_kernel<<<Q, RR_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
         ids.data_ptr<int>(), dist.data_ptr<float>(), n,
         (const __half*)Xf.data_ptr<at::Half>(), Qv.data_ptr<float>(), dim,
-        (int)depth, (int)k, oi.data_ptr<int>(), od.data_ptr<float>());
+        (int)depth, (int)k, oi.data_ptr<int>(), od.data_ptr<float>(), (int)(mma && device_sm() >= 80));
     C10_CUDA_CHECK(cudaGetLastError());
     return {oi, od};
 }
@@ -1874,7 +1981,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     mod.def("init_states", &init_states, "initialise per-branch search states");
     mod.def("advance",     &advance,     "advance each branch by delta expansions");
     mod.def("rerank_fused", &rerank_fused, "dedup + narrow top-depth + fp16 rescore + top-k, one block per query");
-    mod.def("set_tc4",     &set_tc4,     "4-bit expansion on Tensor Cores: 0 off, 1 int4 MMA (native on sm_80), 2 int8 MMA (native on sm_80/90/120)");
+    mod.def("set_tc4",     &set_tc4,     "4-bit expansion on Tensor Cores: -1 auto, 0 off, 1 int4 MMA (native sm_80-89), 2 int8 MMA (native sm_80+)");
+    mod.def("tc4_mode",    &tc4_mode,    "the 4-bit Tensor Core mode in effect on this GPU (auto resolved)");
     mod.def("merge_branches", &merge_branches,
             "dedup by id and take the k nearest, one block per query");
     mod.def("occupancy", &occupancy,

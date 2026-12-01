@@ -44,12 +44,17 @@ def ext():
     global _EXT
     if _EXT is None:
         from torch.utils.cpp_extension import load
-        # Blackwell RTX PRO 6000 is sm_120; naming it keeps the build off the
-        # "compile for every arch torch knows" path.
-        os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
+        # Build for the GPU that is here unless TORCH_CUDA_ARCH_LIST says
+        # otherwise; one arch keeps the build off the "every arch torch knows"
+        # path, and the arch is part of the cache name so GPUs sharing a cache
+        # directory never load each other's binary.
+        if "TORCH_CUDA_ARCH_LIST" not in os.environ:
+            major, minor = torch.cuda.get_device_capability()
+            os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
+        arch = "".join(c for c in os.environ["TORCH_CUDA_ARCH_LIST"] if c.isalnum())
         src = Path(__file__).parent / "csrc" / "local_search.cu"
         _EXT = load(
-            name="gpuann_local_search",
+            name="gpuann_local_search_sm" + arch,
             sources=[str(src)],
             # -fmad=false: without it nvcc contracts q*x+acc into an FMA, whose
             # unrounded product the CPU reference cannot reproduce, and the
@@ -60,7 +65,24 @@ def ext():
             extra_cflags=["-O3"],
             verbose=False,
         )
+        tensor_cores(os.environ.get("GPUANN_TC4", "auto"))
     return _EXT
+
+
+def tensor_cores(mode: str = "auto") -> int:
+    """Which engine computes 4-bit traversal distances; returns the mode in effect.
+
+    "auto" (default): int4 MMA on sm_80-89, int8 MMA from sm_90 (native there;
+    int4 is emulated), CUDA cores below sm_80 or when the corpus does not fit
+    (d % 128 != 0, L2 metric, a sign-code filter). "int4" / "int8" force a form
+    (an error where it cannot run); "off" is the CUDA-core decode path. The two
+    MMA forms compute the same integers. Also settable with GPUANN_TC4.
+    """
+    codes = {"auto": -1, "off": 0, "int4": 1, "int8": 2}
+    if mode not in codes:
+        raise ValueError(f"tensor core mode must be one of {sorted(codes)}")
+    ext().set_tc4(codes[mode])
+    return int(ext().tc4_mode())
 
 
 def next_pow2(x: int) -> int:
@@ -589,7 +611,7 @@ def load_codes(data, name=None, margin=0.20, device="cuda"):
 
 @torch.no_grad()
 def rerank(state: SearchState, Xf, Qv, k=10, depth=32, metric=METRIC_IP,
-           chunk=256, fused=True):
+           chunk=256, fused=True, mma=False):
     """Best k of the queue, rescored against the full-precision corpus.
 
     A narrow stored vector loses recall by mis-ordering what it reaches, not by
@@ -621,7 +643,7 @@ def rerank(state: SearchState, Xf, Qv, k=10, depth=32, metric=METRIC_IP,
     if (fused and metric == METRIC_IP and Xf.dtype == torch.float16 and depth
             and depth <= 64 and ids.shape[1] <= 2048 and Xf.shape[1] % 256 == 0):
         return ext().rerank_fused(ids.to(torch.int32).contiguous(), dist.float().contiguous(),
-                                  Xf.contiguous(), Qv.float().contiguous(), int(depth), int(k))[0]
+                                  Xf.contiguous(), Qv.float().contiguous(), int(depth), int(k), int(bool(mma)))[0]
     out = torch.full((ids.shape[0], k), -1, dtype=torch.int32, device=ids.device)
     for s in range(0, ids.shape[0], chunk):
         e = min(s + chunk, ids.shape[0])

@@ -121,6 +121,55 @@ Caveats:
 
 The decode work per candidate grows with d, so removing it pays more at the paper's 3072/4096-d corpora than at 1024. Correctness at d = 4096 was checked the same way as at d = 1024: the integer formula matches on 38k entries (max err 2.9e-5), and recall after the rescore is 0.9983 in all three modes.
 
+
+## Running on other GPUs
+
+Both Tensor Core paths build and run from sm_70 up. The extension is compiled
+for the GPU that is present (`TORCH_CUDA_ARCH_LIST` overrides), and the engine
+is chosen from what that GPU runs natively. The table below comes from SASS
+(nvcc 12.8); "emul." means ptxas rewrites the instruction into int8 MMAs plus
+ALU operations.
+
+| GPU (arch) | int4 MMA `m16n8k64.u4` | int8 MMA `m16n8k32.u8` | binary MMA `m8n8k128.b1` | 4-bit path, `auto` | fp16 filter, `auto` |
+|---|---|---|---|---|---|
+| V100, T4 (sm_70/75) | – | – | – | CUDA cores | CUDA-core popc |
+| A100, A10/30x0, L4/L40/40x0 (sm_80/86/89) | native | native | native | int4 | binary MMA |
+| H100 (sm_90) | emul. | native | native | int8 | binary MMA |
+| B200, RTX 50x0 / PRO 6000 (sm_100/120) | emul. | native | emul. | int8 | binary MMA (emul.); `SWANN_CODE_ENGINE=popc` to compare |
+
+Controls:
+- 4-bit path: `gpuann.engine.tensor_cores("auto"|"int4"|"int8"|"off")` or `GPUANN_TC4`. In `auto` mode the path falls back to CUDA cores without an error when the corpus does not fit (d % 128 != 0, L2 metric, or a sign-code filter); an explicitly requested mode raises an error instead.
+- fp16 filter: `swann._engine.code_engine("auto"|"mma"|"popc")` or `SWANN_CODE_ENGINE`.
+
+Every engine computes the same integers, so changing the engine changes speed only, never results. Checked on an A100:
+- int4 vs int8 against the integer formula;
+- popc vs binary MMA: ids, distances and counters bit-identical.
+
+The CUDA-core popc filter runs at 0.84x the MMA filter's QPS there.
+
+Builds for sm_70/75/80/86/89/90/100/120 succeed in one pass for both packages. Run-time behaviour has been measured only on the A100.
+
+The fused rescore also has an fp16 MMA form (`rerank(..., mma=True)`: A rows hold fp16(q) and fp16(q − fp16(q)); B is the candidates' fp16 rows). It agrees with the CUDA-core form on 99.99% of top-10 sets but is not faster: 0.96 vs 0.87 ms at a batch of 10^4, and 0.091 vs 0.087 ms at 100. It is off by default, because the rescore is memory-bound.
+
+## When the Tensor Cores make it faster, and why
+
+The cost of scoring one candidate during an expansion is the bytes read plus the work done per candidate. Tensor Cores change only the second term.
+
+- **4-bit traversal: the per-candidate work dominates.**
+  - The code is d/2 bytes, but the CUDA-core decode costs about one operation per coordinate plus an FMA. The draft's Table 7 shows the consequence: 544 GB/s.
+  - The int4/int8 MMA reads the packed code as it is stored and removes the decode.
+  - The gain grows with d, because decode work scales with d: 1.2–1.4x at d=256 (NYTimes), 1.7–1.8x at d=1024 (MS MARCO Cohere), 1.8–3.2x at d=4096.
+  - The gain grows with the recall target, because more evaluations per query means a larger share of time in distance work.
+- **fp16 traversal: the bytes dominate.**
+  - The exact distance reads 2d bytes per candidate and is bandwidth-bound. A padded fp16 MMA ties with CUDA cores, so the Tensor Cores cannot speed the exact distance itself.
+  - Instead they make a filter affordable. The 1-bit code is d/8 bytes, and the shipped scalar estimate of it was instruction-bound and made search slower.
+  - On the binary MMA, the estimate removes about half of the exact evaluations, and `cinit` removes 35–80% more at the first expansion of each branch.
+  - The gain is largest when exact evaluations dominate the time: high d, high recall, large batches.
+- **Small batches.** A query's blocks are latency-bound. The Tensor Core paths still help (1.2–1.3x at a batch of 100), but fixed costs such as seed selection, state setup and launches dilute the gain. CUDA graphs reduce those fixed costs further.
+- **Where they do not help.**
+  - The fp16 exact distance and the rescore, which are both memory-bound.
+  - Very small d, where there is little per-candidate work to remove.
+
 ## 3. Variant B: fp16 traversal with a Tensor Core prefilter (supporting result)
 
 Code: `swann` main-line kernel, branch `tc-two-phase` (on top of `main`): `warp_code_tile`, `advance2_kernel`, `team_dist_ahead`. Not yet ported to `gpuann`.
