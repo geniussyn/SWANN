@@ -1,15 +1,19 @@
-"""SWANN: intra-query parallel graph ANN search on GPUs, with Tensor Core distances.
+"""SWANN: intra-query parallelism for GPU graph ANN search with tensor cores.
 
     import swann
-    index = swann.Index.build(X, metric="ip", storage="fp16")   # or "fp32", "4bit"
-    ids, dist = index.search(Q, k=10)
-"""
-__version__ = "0.2.0"
+    index = swann.Index.build(X, metric="ip")     # graph (degree 64) + 4-bit codes
+    ids, dist = index.search(Q, k=10, branches=8, queue=16, stop_eps=0.05)
 
-from . import engine, refcpu                            # noqa: F401
-from .engine import (METRIC_IP, METRIC_L2, POLICY_BEST, POLICY_ROUND_ROBIN,  # noqa: F401
-                     SearchState, advance, branch_topk, init_states,
-                     merge_branches, search, visited_size,
-                     overflow_guard, tensor_cores, code_engine, two_phase)
-from .index import Index, SearchConfig                  # noqa: F401
-from .build import build_graph                          # noqa: F401
+Modules: `build` (the graph builder), `engine` (the search kernel and its state),
+`seeds` (seed selection from the pool), `index` (the two calls above), `refcpu`
+(a CPU reference of the search, for tests).
+"""
+__version__ = "1.0.0"
+
+from . import engine, seeds                                  # noqa: F401
+from .engine import METRIC_IP, METRIC_L2, search, set_scoring  # noqa: F401
+from .build import build_graph                               # noqa: F401
+from .index import Index, SearchConfig                       # noqa: F401
+
+__all__ = ["Index", "SearchConfig", "build_graph", "search", "set_scoring", "engine", "seeds",
+           "METRIC_IP", "METRIC_L2"]

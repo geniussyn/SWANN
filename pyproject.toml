@@ -4,11 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "swann"
-version = "0.2.0"
-description = "Intra-query parallel graph ANN search on GPUs, with Tensor Core distances"
+version = "1.0.0"
+description = "Intra-query parallelism for GPU graph ANN search with tensor cores"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24", "torch>=2.4"]
+
+[project.optional-dependencies]
+test = ["pytest"]
 
 [project.urls]
 Source = "https://github.com/geniussyn/SWANN"
@@ -17,7 +20,6 @@ Source = "https://github.com/geniussyn/SWANN"
 packages = ["swann"]
 
 [tool.setuptools.package-data]
-# The CUDA sources ship with the package: the extension is compiled on first
-# import, against whatever torch and driver the user has, rather than shipped
-# as a wheel per architecture.
-swann = ["csrc/*.cu", "csrc/*.cuh"]
+# The CUDA sources ship with the package and are compiled on first use against
+# the installed torch and CUDA toolkit (or ahead of time: python -m swann.compile).
+swann = ["csrc/*.cu", "csrc/*.cpp"]

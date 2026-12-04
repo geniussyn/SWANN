@@ -63,7 +63,7 @@ def build_ext():
     """Build (once, cached) and return the graph-build extension."""
     global _BUILD
     if _BUILD is None:
-        if not has_build_ext():
+        if torch.cuda.is_available() and not has_build_ext():
             raise RuntimeError("the graph builder's kernels need an sm_80 or newer GPU")
         from torch.utils.cpp_extension import load
         _BUILD = load(name="swann_build" + _tag(),

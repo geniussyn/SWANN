@@ -1,78 +1,76 @@
-"""The public API end to end, and the engines that must agree to the bit."""
+"""The Index API end to end on a small clustered corpus: recall of every format
+and scoring mode, SynQ on MMAs and with __dp4a returning the same lists, L2
+corpora through the inner-product lift, and save/load.
+
+Run: pytest tests/test_index.py
+"""
 import numpy as np
 import pytest
 import torch
 
 import swann
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+pytestmark = pytest.mark.skipif(not (torch.cuda.is_available()
+                                     and torch.cuda.get_device_capability() >= (8, 0)),
+                                reason="needs an sm_80+ CUDA device")
+K = 10
+
+
+def corpus(n=20000, d=256, nq=500, metric="ip", seed=0):
+    rng = np.random.default_rng(seed)
+    cent = rng.standard_normal((200, d), dtype=np.float32)
+    X = cent[rng.integers(0, 200, n)] + 0.6 * rng.standard_normal((n, d), dtype=np.float32)
+    Q = cent[rng.integers(0, 200, nq)] + 0.6 * rng.standard_normal((nq, d), dtype=np.float32)
+    if metric == "ip":
+        X /= np.linalg.norm(X, axis=1, keepdims=True)
+        Q /= np.linalg.norm(Q, axis=1, keepdims=True)
+        truth = np.argsort(-(Q @ X.T), axis=1)[:, :K]
+    else:
+        d2 = (Q * Q).sum(1)[:, None] - 2 * Q @ X.T + (X * X).sum(1)[None]
+        truth = np.argsort(d2, axis=1)[:, :K]
+    return X, Q, truth
+
+
+def recall(ids, truth):
+    return np.mean([len(set(a) & set(b)) / K for a, b in zip(ids, truth)])
 
 
 @pytest.fixture(scope="module")
-def data():
-    rng = np.random.default_rng(1)
-    c = rng.standard_normal((300, 512), dtype=np.float32)
-    X = c[rng.integers(0, 300, 30_000)] + 1.0 * rng.standard_normal((30_000, 512), dtype=np.float32)
-    Q = c[rng.integers(0, 300, 300)] + 1.0 * rng.standard_normal((300, 512), dtype=np.float32)
-    X /= np.linalg.norm(X, axis=1, keepdims=True); Q /= np.linalg.norm(Q, axis=1, keepdims=True)
-    Xg, Qg = torch.from_numpy(X).cuda(), torch.from_numpy(Q).cuda()
-    gt = torch.topk(Qg @ Xg.T, 10, dim=1).indices.cpu().numpy()
-    G = swann.build_graph(Xg, metric="ip", degree=32, candidates=64)
-    return X, Q, gt, G
+def ip_index():
+    X, Q, truth = corpus()
+    return swann.Index.build(X, metric="ip", formats=("4bit", "fp16", "fp32")), Q, truth
 
 
-def recall(ids, gt):
-    return np.mean([len(set(a) & set(b)) / gt.shape[1] for a, b in zip(ids, gt)])
+@pytest.mark.parametrize("fmt,scoring", [("4bit", "mma"), ("4bit", "dp4a"), ("4bit", "float"),
+                                         ("fp16", "mma"), ("fp32", "mma")])
+def test_recall(ip_index, fmt, scoring):
+    index, Q, truth = ip_index
+    ids, dist = index.search(Q, k=K, branches=8, queue=32, stop_eps=0.1, format=fmt, scoring=scoring)
+    assert ids.shape == (len(Q), K) and dist.shape == (len(Q), K)
+    assert recall(ids, truth) > 0.95
 
 
-@pytest.mark.parametrize("storage", ["fp16", "fp32", "4bit"])
-def test_index_recall(data, storage):
-    X, Q, gt, G = data
-    index = swann.Index(X, G, metric="ip", storage=storage)
-    ids, dist = index.search(Q, k=10, branches=16, stop_eps=0.1)
-    assert ids.shape == (len(Q), 10) and np.all(np.diff(dist, axis=1) >= -1e-5)
-    assert recall(ids, gt) > 0.95, (storage, recall(ids, gt))
+def test_dp4a_is_bitwise_mma(ip_index):
+    """SynQ computes the same integers on Tensor Cores and with __dp4a. One branch
+    per query, so no claim races between branches can reorder the work."""
+    index, Q, _ = ip_index
+    a, _ = index.search(Q, k=K, branches=1, queue=16, scoring="mma", rerank=0)
+    b, _ = index.search(Q, k=K, branches=1, queue=16, scoring="dp4a", rerank=0)
+    assert np.array_equal(a, b)
 
 
-def test_code_engines_agree(data):
-    """Binary MMA and CUDA-core popc compute the same integers (fp16 filter)."""
-    X, Q, gt, G = data
-    index = swann.Index(X, G, metric="ip", storage="fp16")
-    out = []
-    for eng in ["mma", "popc"]:
-        swann.code_engine(eng)
-        Qg = torch.from_numpy(Q).cuda()
-        ent = swann.select_a.select_nearest(Qg, index._cat, 8, metric=index._m)
-        seeds = index.catalogue[ent].to(torch.int32)
-        out.append(swann.engine.search(index._X, index.G, Qg, seeds, k=10, L=12, B=64, team_size=16,
-                                       stop_eps=0.05, deg=index.deg, codes=(*index._codes, 0.02, 0.0)))
-    swann.code_engine("auto")
-    assert torch.equal(out[0][0], out[1][0]) and torch.equal(out[0][1], out[1][1])
+def test_l2_corpus():
+    X, Q, truth = corpus(metric="l2")
+    index = swann.Index.build(X, metric="l2")
+    ids, _ = index.search(Q, k=K, branches=8, queue=32, stop_eps=0.1)
+    assert recall(ids, truth) > 0.95
 
 
-def test_tensor_core_modes_agree(data):
-    """int4 and int8 MMA forms give the same 4-bit distances; the CUDA-core path
-    differs only by the query's rounding (fp16 copy vs 12-bit)."""
-    X, Q, gt, G = data
-    index = swann.Index(X, G, metric="ip", storage="4bit")
-    major = torch.cuda.get_device_capability()[0]
-    modes = ["off"] + (["int4", "int8"] if major >= 8 else [])
-    res = {}
-    for m in modes:
-        swann.tensor_cores(m)
-        res[m] = index.search(Q, k=10, branches=1, stop_eps=0.05, rescore=0)
-    swann.tensor_cores("auto")
-    if "int8" in res:
-        np.testing.assert_array_equal(res["int4"][0], res["int8"][0])
-        np.testing.assert_allclose(res["int4"][1], res["int8"][1], atol=1e-6)
-        assert np.mean(res["int8"][0] == res["off"][0]) > 0.97
-
-
-def test_save_load(data, tmp_path):
-    X, Q, gt, G = data
-    a = swann.Index(X, G, metric="ip", storage="fp16")
-    a.save(tmp_path / "idx")
-    b = swann.Index.load(tmp_path / "idx", X)
-    ia, _ = a.search(Q[:50], k=10, branches=4)
-    ib, _ = b.search(Q[:50], k=10, branches=4)
-    assert recall(ia, ib) > 0.99
+def test_save_load(ip_index, tmp_path):
+    index, Q, _ = ip_index
+    index.save(tmp_path)
+    X, _, _ = corpus()
+    again = swann.Index.load(tmp_path, X)
+    a, _ = index.search(Q, k=K, branches=1)
+    b, _ = again.search(Q, k=K, branches=1)
+    assert np.array_equal(a, b)

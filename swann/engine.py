@@ -1,31 +1,35 @@
-"""The common search engine: explicit entries, a resumable state, exact distances.
+"""The search engine: explicit seeds, a resumable per-branch state, one kernel.
 
-Three designs (reach sketch, probe-then-select, GPU batched selection) are meant
-to differ in *which* entries they search from and in nothing else. That only
-holds if the search itself is one piece of code with one set of semantics, so
-the semantics are fixed here and the design variants are not allowed to restate
-them:
+`search` runs V branches of every query, one thread block each, from given seed
+nodes, and merges their queues into the top-k (Section 4 of the paper). The
+branches of one query share a distance table with claims (`shared_cache`,
+`exclusive`), a bound on the answer (`shared_bound`), and stop by the slack
+`stop_eps` against the query's current k-th distance.
+
+The semantics are fixed here so that every caller searches the same way:
 
   queue      best-L over everything evaluated so far, sorted by (distance, id),
              with the `expanded` flag carried along by every merge.
-  stop       budget spent, or no retained candidate left unexpanded. Never "the
-             queue did not change this round".
+  stop       budget spent, or no retained candidate left unexpanded, or the
+             best unexpanded candidate is beyond (1 + stop_eps) x the k-th.
   budget     node expansions, counted per branch. Distance evaluations are a
              separate counter and are never conflated with it.
   resume     advance(a) then advance(b) == advance(a+b). Nothing is recomputed
              and nothing is thrown away between calls.
 
-The harness is torch rather than CuPy (the design document's wording): torch is
-what this box has, it owns the device arrays and the C++/CUDA extension
-toolchain, and the kernel reads raw contiguous pointers either way.
+Stored formats: fp32, fp16, and 4-bit codes of the rotated vectors
+(`pack_narrow`), which are reranked against an fp16 copy (`rerank`). How the
+4-bit codes are scored is a process-wide switch, `set_scoring`:
+
+  "mma"    SynQ on int8 Tensor Core MMAs (the paper's SWANN; needs d % 128 == 0)
+  "dp4a"   the same 12-bit integer score with __dp4a on CUDA cores (bit-identical)
+  "float"  unpack the codes to floats on CUDA cores (the 4-bit CUDA-core variant)
+  "int4"   SynQ on int4 MMAs (sm_80/sm_86/sm_89/sm_90 only)
 """
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
-from pathlib import Path
 
-import numpy as np
 import torch
 
 POLICY_BEST = 0          # expand the nearest unexpanded candidate, always
@@ -33,78 +37,25 @@ POLICY_ROUND_ROBIN = 1   # give each seed lineage its turn
 
 METRIC_IP = 0   # distance = 1 - dot. Vectors must be L2-normalised.
 METRIC_L2 = 1   # distance = ||q - x||^2
-NCTR = 11        # expansions, distance evals, hash failures, exhausted,
+NCTR = 10        # expansions, distance evals, hash failures, exhausted,
                 # cache hits, cache slots claimed
 
-_EXT = None
-
-
 def ext():
-    """Build (once, cached) and return the CUDA extension."""
-    global _EXT
-    if _EXT is None:
-        from torch.utils.cpp_extension import load
-        # Build for the GPU that is here unless TORCH_CUDA_ARCH_LIST says
-        # otherwise; one arch keeps the build off the "every arch torch knows"
-        # path, and the arch is part of the cache name so GPUs sharing a cache
-        # directory never load each other's binary.
-        if "TORCH_CUDA_ARCH_LIST" not in os.environ:
-            major, minor = torch.cuda.get_device_capability()
-            os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
-        arch = "".join(c for c in os.environ["TORCH_CUDA_ARCH_LIST"] if c.isalnum())
-        src = Path(__file__).parent / "csrc" / "local_search.cu"
-        _EXT = load(
-            name="swann_local_search_sm" + arch,
-            sources=[str(src)],
-            # -fmad=false: without it nvcc contracts q*x+acc into an FMA, whose
-            # unrounded product the CPU reference cannot reproduce, and the
-            # design's own acceptance test is "the CPU local search agrees".
-            # The distance loop reads D floats per distance and does D flops, so
-            # it is bound by memory, not by the multiply-add: the fix is free.
-            extra_cuda_cflags=["-O3", "-lineinfo", "-fmad=false", "--expt-relaxed-constexpr"] + ([f"-DNIB4_RESIDENT={os.environ['SWANN_NIB4_RESIDENT']}"] if os.environ.get("SWANN_NIB4_RESIDENT") else []),
-            extra_cflags=["-O3"],
-            verbose=False,
-        )
-        tensor_cores(os.environ.get("SWANN_TC4", "auto"))
-        code_engine(os.environ.get("SWANN_CODE_ENGINE", "auto"))
-    return _EXT
+    """The compiled search extension (built on first use, then cached)."""
+    from ._ext import search_ext
+    return search_ext()
 
 
-def code_engine(name: str = "auto") -> str:
-    """Engine for the fp32/fp16 two-phase sign-code estimate.
-
-    "auto"/"mma": binary Tensor Core MMA where the GPU has it (sm_80 and up; on
-    sm_100/sm_120 ptxas emulates it with int8 MMAs) and d % 512 == 0, CUDA cores
-    otherwise; "popc": CUDA cores always. Same integers either way. Also
-    settable with SWANN_CODE_ENGINE.
-    """
-    if name not in ("auto", "mma", "popc"):
-        raise ValueError("code engine must be auto, mma or popc")
-    ext().set_code_engine(1 if name == "popc" else 0)
-    return name
+SCORING = {"float": 0, "int4": 1, "mma": 2, "dp4a": 3}
 
 
-def two_phase(on: bool = True) -> bool:
-    """fp32/fp16 corpora with sign codes: run the filter as the two-phase Tensor
-    Core expansion (default) or as the one-phase CUDA-core loop it replaced."""
-    ext().set_two_phase(-1 if on else 0)
-    return on
-
-
-def tensor_cores(mode: str = "auto") -> int:
-    """Which engine computes 4-bit traversal distances; returns the mode in effect.
-
-    "auto" (default): int4 MMA on sm_80-89, int8 MMA from sm_90 (native there;
-    int4 is emulated), CUDA cores below sm_80 or when the corpus does not fit
-    (d % 128 != 0, L2 metric, a sign-code filter). "int4" / "int8" force a form
-    (an error where it cannot run); "off" is the CUDA-core decode path. The two
-    MMA forms compute the same integers. Also settable with SWANN_TC4.
-    """
-    codes = {"auto": -1, "off": 0, "int4": 1, "int8": 2}
-    if mode not in codes:
-        raise ValueError(f"tensor core mode must be one of {sorted(codes)}")
-    ext().set_tc4(codes[mode])
-    return int(ext().tc4_mode())
+def set_scoring(mode: str) -> None:
+    """How 4-bit codes are scored, for every later search in this process
+    (see the module docstring). The default of a fresh process is "float";
+    swann.Index sets it per search."""
+    if mode not in SCORING:
+        raise ValueError(f"scoring must be one of {sorted(SCORING)}")
+    ext().set_tc4(SCORING[mode])
 
 
 def next_pow2(x: int) -> int:
@@ -146,11 +97,10 @@ def pack_narrow(X: torch.Tensor, bits: int = 4, rot: torch.Tensor = None,
                 chunk: int = 200_000, clip: float = None):
     """(uint8 [N, d/2], scale [N], rot) -- the corpus as two 4-bit values a byte.
 
-    Asymmetric: only the stored side is quantised and the query stays fp32,
-    which is the only form the lab's quantisation work found usable. A fixed
-    random rotation is applied first and is what makes a per-vector scale fit:
-    without it the scale is set by one outlier coordinate and the error roughly
-    doubles at every width (bench/stored_precision.py).
+    Asymmetric: only the stored side is quantised to 4 bits (the query is
+    quantised to 12 bits inside the kernel). A fixed random rotation is applied
+    first and is what makes a per-vector scale fit: without it the scale is set
+    by one outlier coordinate and the error roughly doubles at every width.
 
     The rotation has to reach the query too, which `rotate_queries` does once a
     batch -- one d x d multiply, 0.03 ms for 2000 queries at d = 1024.
@@ -168,8 +118,8 @@ def pack_narrow(X: torch.Tensor, bits: int = 4, rot: torch.Tensor = None,
     a working kernel returning recall 0.
     """
     assert X.is_cuda and X.dtype == torch.float32 and X.is_contiguous()
-    if bits not in (2, 4):
-        raise ValueError(f"bits must be 2 or 4; got {bits}")
+    if bits not in (2, 4, 8):
+        raise ValueError(f"bits must be 2, 4 or 8; got {bits}")
     N, d = X.shape
     if d % 32:
         raise ValueError(f"a packed corpus needs d % 32 == 0; got {d}")
@@ -197,51 +147,24 @@ def pack_narrow(X: torch.Tensor, bits: int = 4, rot: torch.Tensor = None,
     return out.contiguous(), scale.contiguous(), rot
 
 
-@torch.no_grad()
-def pack_sign(X: torch.Tensor, per_vector: bool = False, chunk: int = 200_000):
-    """(uint8 [N, d/8], scale [N], identity) -- BBQ's 1-bit corpus, for xbits=1.
-
-    The code is sign(x) per dimension: no rotation and no centring, which is
-    the estimator BBQ ships (q . sign(x), bbq-rev/code/bbq_hnsw.py); rotation
-    was measured to cost query-tail budget on 18/18 cells. Bit 1 means x > 0.
-    Byte k holds dimensions 8k..8k+7, low bit first, so a 32-bit word holds 32
-    consecutive dimensions the way the kernel's nib1 loader reads them.
-
-    The scale only puts the score in distance units, so the queue's stop rule
-    (radius * (1 + eps)) means roughly what it means in fp32. With
-    per_vector=False it is one constant, mean ||x||_1 / d, and the ranking is
-    exactly BBQ's. per_vector=True uses each vector's own ||x||_1 / d -- the
-    least-squares scale for alpha * sign(x) -- which is a different estimator.
-    """
-    assert X.is_cuda and X.dtype == torch.float32 and X.is_contiguous()
-    N, d = X.shape
-    if d % 32:
-        raise ValueError(f"a packed corpus needs d % 32 == 0; got {d}")
-    out = torch.empty((N, d // 8), dtype=torch.uint8, device=X.device)
-    scale = torch.empty(N, dtype=torch.float32, device=X.device)
-    for s0 in range(0, N, chunk):
-        e = min(s0 + chunk, N)
-        v = X[s0:e]
-        b = (v > 0).to(torch.uint8)
-        packed = b[:, 0::8]
-        for i in range(1, 8):
-            packed = packed | (b[:, i::8] << i)
-        out[s0:e] = packed
-        scale[s0:e] = v.abs().mean(1)
-        del b, packed
-    if not per_vector:
-        scale.fill_(float(scale.mean()))
-    return out.contiguous(), scale.contiguous(), None
-
-
 def pack4(X, rot=None, chunk=200_000, clip=None):
     """`pack_narrow` at 4 bits, kept because callers name it."""
     return pack_narrow(X, 4, rot, chunk, clip)
 
 
 def rotate_queries(Qv: torch.Tensor, rot: torch.Tensor):
-    """Queries into the basis `pack4` quantised in. Charged to the search."""
-    return (Qv @ rot).contiguous()
+    """Queries into the basis `pack4` quantised in. Charged to the search.
+
+    A TF32 GEMM: the rotated query is quantized to 12 bits right after, so TF32's 10-bit
+    mantissa with fp32 accumulation does not change it beyond that quantization, and the final order is
+    set by the fp16 rerank, which does not use the rotation. In fp32 this GEMM was ~44% of the time at
+    d = 4096 on the A100. allow_tf32 is process-global, so it is scoped here."""
+    prev = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True
+    try:
+        return (Qv @ rot).contiguous()
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev
 
 
 def graph_degrees(G: torch.Tensor):
@@ -344,10 +267,6 @@ class SearchState:
     @property
     def exhausted(self) -> torch.Tensor:      # [Q, J] stopped for lack of candidates
         return self.counters[..., 3]
-
-    @property
-    def code_skips(self) -> torch.Tensor:     # [Q, J] candidates a code estimate skipped
-        return self.counters[..., 10]
 
     @property
     def stalled(self) -> torch.Tensor:        # [Q, J] stopped because k-th stopped moving
@@ -573,13 +492,10 @@ def advance(X, G, Qv, state: SearchState, delta_expansions: int,
     so after a few expansions most of the rectangle is blocks that will exit on
     their first test.
 
-    `codes` is an optional (codes, alpha, mu, margin) from
-    `offline/build_codes.py`. Given it, an expansion estimates each neighbour's
-    distance from its sign code -- 1/32 of the bytes -- and reads the full vector
-    only when the estimate leaves it able to enter the queue. Measured on MS
-    MARCO, 87% of the bytes an expansion moves are spent on candidates it then
-    rejects, and the code keeps 100% of the ones the exact test admits. It
-    changes which distances are computed, so it is off unless asked for.
+    `codes` is an optional (codes, alpha, mu, margin) sign-code prefilter for
+    fp32/fp16 corpora: an expansion estimates each neighbour's distance from its
+    1-bit code and reads the full vector only when the estimate leaves it able
+    to enter the queue. The paper's configurations do not use it (None).
 
     `deg` is an optional (deg[N], max_deg) from `graph_degrees(G)`. Given it,
     an expansion costs the node's own degree rather than the matrix width: the
@@ -595,10 +511,8 @@ def advance(X, G, Qv, state: SearchState, delta_expansions: int,
     if codes is None:
         cd, al, cm, mg = empty_i, empty_f, empty_f, 0.0
     else:
-        cd, al, cm, mg = codes[:4]
+        cd, al, cm, mg = codes
         assert cd.dtype == torch.int32 and al.dtype == torch.float32
-        # 5th element: provisional-radius slack for the two-phase filter (-1 off)
-        ext().set_cinit(float(codes[4]) if len(codes) > 4 else -1.0)
     if deg is None:
         dg, dmax = empty_i, 0
     else:
@@ -617,35 +531,14 @@ def advance(X, G, Qv, state: SearchState, delta_expansions: int,
     return state
 
 
-def load_codes(data, name=None, margin=0.20, device="cuda"):
-    """The sign code, its per-node scale and the corpus mean, as `advance` wants.
-
-    `margin` is in the corpus's distance units and has to be set per corpus: on
-    MS MARCO 0.20 keeps every admitted candidate while letting 27.4% of the
-    neighbour slots through, and 0.30 lets 85.6% through and buys nothing.
-    """
-    import json
-    from pathlib import Path
-    import numpy as np
-    d = Path(data)
-    if name is None:
-        man = json.loads((d / "manifest.json").read_text())
-        name = "1bit" if man["metric"].startswith("ip") else "int8"
-    cd = torch.from_numpy(np.load(d / f"codes_{name}.npy")).to(device)
-    al = torch.from_numpy(np.load(d / f"alpha_{name}.npy")).to(device)
-    cm = torch.from_numpy(np.load(d / f"mu_{name}.npy")).to(device)
-    return cd.contiguous(), al.contiguous(), cm.contiguous(), margin
-
-
 @torch.no_grad()
 def rerank(state: SearchState, Xf, Qv, k=10, depth=32, metric=METRIC_IP,
-           chunk=256, fused=True, mma=False):
+           chunk=256, fused=True):
     """Best k of the queue, rescored against the full-precision corpus.
 
     A narrow stored vector loses recall by mis-ordering what it reaches, not by
     failing to reach it: on MS MARCO the 4-bit search returns 0.9185 where fp16
-    returns 0.9949, and rescoring the queue takes it back to 0.9949
-    (bench/stored_precision.py). So the narrow corpus is a traversal format and
+    returns 0.9949, and rescoring the queue takes it back to 0.9949. So the narrow corpus is a traversal format and
     the full-precision one is the ranking format, and only `depth` of the
     queue's entries ever need the second.
 
@@ -671,7 +564,7 @@ def rerank(state: SearchState, Xf, Qv, k=10, depth=32, metric=METRIC_IP,
     if (fused and metric == METRIC_IP and Xf.dtype == torch.float16 and depth
             and depth <= 64 and ids.shape[1] <= 2048 and Xf.shape[1] % 256 == 0):
         return ext().rerank_fused(ids.to(torch.int32).contiguous(), dist.float().contiguous(),
-                                  Xf.contiguous(), Qv.float().contiguous(), int(depth), int(k), int(bool(mma)))[0]
+                                  Xf.contiguous(), Qv.float().contiguous(), int(depth), int(k))[0]
     out = torch.full((ids.shape[0], k), -1, dtype=torch.int32, device=ids.device)
     for s in range(0, ids.shape[0], chunk):
         e = min(s + chunk, ids.shape[0])

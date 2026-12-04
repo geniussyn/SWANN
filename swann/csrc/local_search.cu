@@ -34,15 +34,13 @@
 #define BLOCK   128
 #define MAXL    512   // L, the queue width, may not exceed this
 #define MAXD    128   // D, the graph out-degree, may not exceed this (== BLOCK)
-#define NCTR   11     // [0] expansions, [1] distance evals, [2] hash failures,
+#define NCTR   10     // [0] expansions, [1] distance evals, [2] hash failures,
                       // [3] exhausted, [4] cache hits, [5] cache slots claimed,
                       // [6] stopped because the k-th best stopped moving,
                       // [7] lineages retired for expanding into covered ground,
                       // [8] candidates that beat the queue's worst (effective
                       //     fan-out: how much of an adjacency list can matter),
                       // [9] expansions those were counted over
-                      // [10] candidates a code estimate skipped (was [3], which the
-                      //      exhausted flag overwrote)
 #define CPROBE  32    // bounded probe into the shared cache; a miss just recomputes
 
 // H == 1 means the per-branch visited table is switched off. In exclusive mode
@@ -76,11 +74,12 @@ static const int POLICY_ROUND_ROBIN = 1;   // nearest unexpanded of lineage (ste
 // The bound is the best k-th distance any of this query's CTAs has reached. Every
 // branch tests its own frontier against it rather than against its own queue, so
 // a branch that landed somewhere the answer has already passed stops at once
-// instead of mining a region that cannot contribute. Distances are non-negative,
-// so their bit patterns order the same way as the floats and a plain integer
-// atomicMin is a float atomicMin.
+// instead of mining a region that cannot contribute. Quantized distances can be
+// negative, so a non-negative value takes an integer atomicMin and a negative
+// one an unsigned atomicMax, which together order floats of either sign.
 __device__ __forceinline__ void bound_min(float* bound, float v) {
-    atomicMin((int*)bound, __float_as_int(v));
+    if (v >= 0.f) atomicMin((int*)bound, __float_as_int(v));
+    else          atomicMax((unsigned int*)bound, __float_as_uint(v));
 }
 
 static const int METRIC_IP = 0;   // distance = 1 - dot, for L2-normalised vectors
@@ -135,21 +134,22 @@ __device__ __forceinline__ unsigned team_mask(int tid) {
 // A fourth storage width: two signed 4-bit values per byte, with a per-vector
 // scale carried alongside. 16 bytes is then 32 values, so one lane's load covers
 // four times what fp32 does. The query stays fp32 and the accumulation stays
-// fp32 -- only the stored side is narrow, which is the asymmetric scoring the
-// lab's quantisation work found to be the only usable kind -- and the corpus is
+// fp32 -- only the stored side is narrow (asymmetric scoring) -- and the corpus is
 // rotated offline so a per-vector scale is not set by one outlier coordinate.
 //
 // The width is chosen for the hardware and not for the error. A nibble is two
 // per byte and 32 per 16-byte load; 3 bits would save a further 25% and needs a
 // shift-and-mask chain, and 7 bits saves 12.5% against a byte and needs the same
-// chain. What the error costs is measured in bench/stored_precision.py and is
-// recovered by rescoring the queue (section 4.7b of ARCHITECTURE.md).
+// chain. What the error costs is recovered by rescoring the queue (rerank).
 struct nib4 { unsigned char b; };      // two 4-bit values a byte
 struct nib2 { unsigned char b; };      // four 2-bit values a byte
-// BBQ's format: one sign bit per dimension, uncentred, so the score is
+// 1-bit format: one sign bit per dimension, uncentred, so the score is
 // sc * <q, sign(x)> and the whole corpus costs d/8 bytes a vector. A set bit
 // is +1 and a clear one -1; decoding is one XOR into the fp32 sign bit.
 struct nib1 { unsigned char b; };      // eight 1-bit signs a byte
+// One byte a value, offset-binary (q + 128). Read on the Tensor Core path by
+// int8 MMAs as stored, with no widening; on CUDA cores by load_narrow.
+struct nib8 { unsigned char b; };
 
 template <typename T> struct Vec;
 template <> struct Vec<float>  { static const int N = 4; };
@@ -161,6 +161,7 @@ template <> struct Vec<__half> { static const int N = 8; };
 template <> struct Vec<nib4>   { static const int N = 8; };
 template <> struct Vec<nib2>   { static const int N = 16; };
 template <> struct Vec<nib1>   { static const int N = 32; };
+template <> struct Vec<nib8>   { static const int N = 8; };
 
 // Bits per stored value, and the offset the packing adds so the exponent trick
 // below yields a signed value with one subtract.
@@ -168,6 +169,7 @@ template <typename T> struct Narrow { static const int BITS = 0, OFF = 0; };
 template <> struct Narrow<nib4> { static const int BITS = 4, OFF = 8; };
 template <> struct Narrow<nib2> { static const int BITS = 2, OFF = 2; };
 template <> struct Narrow<nib1> { static const int BITS = 1, OFF = 0; };
+template <> struct Narrow<nib8> { static const int BITS = 8, OFF = 128; };
 
 // Elements per row differ from bytes per row once a value is narrower than a
 // byte, so the two pointer steps are named rather than open-coded.
@@ -232,7 +234,7 @@ __device__ __forceinline__ void load_vec<__half>(const __half* p, float* out) {
 // Four instructions a value instead of about fifteen. Measured on MS MARCO at
 // eps=0.11, the straightforward version ran 29.6 ms against fp16's 26.2 -- the
 // bytes were a quarter and the arithmetic was not -- which is the same trap the
-// sign-code filter fell into (see the stopping-rules note in ARCHITECTURE.md).
+// sign-code filter fell into.
 // The straightforward version -- shift, mask, sign-extend, convert -- ran 4-bit
 // at 29.6 ms against fp16's 26.1: a quarter of the bytes and none of the
 // arithmetic, which is the trap the sign-code filter fell into as well.
@@ -279,6 +281,11 @@ __device__ __forceinline__ void load_vec<nib4>(const nib4* p, float* out) {
 template <>
 __device__ __forceinline__ void load_vec<nib2>(const nib2* p, float* out) {
     load_narrow<nib2>(p, out);
+}
+
+template <>
+__device__ __forceinline__ void load_vec<nib8>(const nib8* p, float* out) {
+    load_narrow<nib8>(p, out);
 }
 
 // -1.0f is 0xBF800000; XOR-ing bit i into the sign position flips it to +1.0f
@@ -378,6 +385,7 @@ __device__ __forceinline__ void cache_publish(int* table, float* dist, int pos,
 // is two orders of magnitude larger than what fp16 adds here.
 template <typename XT> struct QShared { typedef float  T; };
 template <> struct QShared<nib4>      { typedef __half T; };
+template <> struct QShared<nib8>      { typedef __half T; };
 template <> struct QShared<nib2>      { typedef __half T; };
 template <> struct QShared<nib1>      { typedef __half T; };
 __device__ __forceinline__ float qval(float v)  { return v; }
@@ -544,7 +552,7 @@ __global__ void init_kernel(const XT* __restrict__ X,
     // choose a parent, so the whole search then went somewhere else; nothing
     // else in the state moved, which is why it looked like a race in `advance`.
     // Deduping by index instead is deterministic and costs the duplicate's
-    // distance rather than a wrong answer. See bench/repro_rr_nondeterminism.py.
+    // distance rather than a wrong answer.
     for (int base = 0; base < V; base += nteams) {
         const int si = base + team;
         if (si < V) {
@@ -618,22 +626,11 @@ __global__ void init_kernel(const XT* __restrict__ X,
 // and feeds them to two MMAs; A uses the same permutation, so every MMA pairs the
 // same dimensions on both sides. Needs d % 128 == 0.
 #define TC4_ROWS 4
-// The integer and f16 m16n8k* MMAs used below exist from sm_80. Below that they
-// compile to a trap, and the host never selects a path that reaches them.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-#define SWANN_HAS_MMA80 0
-#else
-#define SWANN_HAS_MMA80 1
-#endif
 __device__ __forceinline__ void mma_u4(int* c, unsigned a0, unsigned a2, unsigned b0, unsigned b1) {
-#if !SWANN_HAS_MMA80
-    __trap();
-#else
     asm volatile("mma.sync.aligned.m16n8k64.row.col.s32.u4.u4.s32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0), "r"(b1));
-#endif
 }
 // One warp, 8 candidates k_v[base..base+8). On return lanes 0..3 hold, for the
 // candidates base+2t and base+2t+1, the four row sums in r[0..3] and r[4..7].
@@ -674,91 +671,11 @@ __device__ __forceinline__ void tc4_tile(const unsigned char* __restrict__ X, in
 #define TC8_COLS 3
 __device__ __forceinline__ void mma_u8(int* c, unsigned a0, unsigned a1, unsigned a2, unsigned a3,
                                        unsigned b0, unsigned b1) {
-#if !SWANN_HAS_MMA80
-    __trap();
-#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.u8.s32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-#endif
 }
-// ---------------------------------------------------------------------------
-// Two-phase sign-code filter for fp32/fp16 corpora on the Tensor Cores.
-//
-// The exact distance reads 2d or 4d bytes and is bandwidth-bound, so the Tensor
-// Cores cannot speed it; they make a filter affordable instead. A 1-bit sign code
-// of x - mu (d/8 bytes) estimates <q, x> = alpha (2 sum_{set bits} q - sum q) +
-// <q, mu>, and the query quantised to 8 bits splits into 8 bit-planes:
-//     sum_{set bits of b} q = lo popc(b) + del sum_j 2^j popc(p_j & b),
-// one mma.m8n8k128.b1.and.popc per 8 candidates per 128 dimensions with the
-// planes as the M rows. A candidate whose estimate lies beyond the frontier
-// limit by more than the margin is never read in full. Lane (g, t) feeds B
-// column g with code words k*16 + t*4 + {0..3}; A row g takes plane g at the same
-// words (row stride cwords + 16, off the banks). Needs cwords % 16 == 0; other
-// widths, sm < 80, and SWANN_CODE_ENGINE=popc use the CUDA-core engine, which
-// produces the same integers.
-__device__ int   d_code_engine = 0;       // 0 = binary MMA where available, 1 = CUDA cores
-__device__ float d_cinit = -1.f;          // provisional-radius slack; < 0 disables
-__device__ __forceinline__ void mma_b1(int& c0, int& c1, unsigned a, unsigned b) {
-#if !SWANN_HAS_MMA80
-    __trap();
-#else
-    asm volatile("mma.sync.aligned.m8n8k128.row.col.s32.b1.b1.s32.and.popc "
-                 "{%0,%1}, {%2}, {%3}, {%0,%1};\n"
-                 : "+r"(c0), "+r"(c1) : "r"(a), "r"(b));
-#endif
-}
-__device__ __forceinline__ void code_tile_mma(const unsigned* __restrict__ planes, int pstride,
-                                              const int* __restrict__ codes, int cwords,
-                                              const int* k_v, int base, int n,
-                                              int* k_S, int* k_pc, int lane) {
-    const int g = lane >> 2, t = lane & 3;
-    const int v = (base + g < n) ? k_v[base + g] : k_v[base];
-    const uint4* c4 = reinterpret_cast<const uint4*>(codes + (size_t)v * cwords) + t;
-    const uint4* a4 = reinterpret_cast<const uint4*>(planes + g * pstride) + t;
-    int c0 = 0, c1 = 0, pc = 0;
-    const int nk = cwords >> 4;
-    for (int k = 0; k < nk; ++k) {
-        const uint4 b = __ldg(c4 + k * 4);
-        const uint4 a = a4[k * 4];
-        mma_b1(c0, c1, a.x, b.x); mma_b1(c0, c1, a.y, b.y);
-        mma_b1(c0, c1, a.z, b.z); mma_b1(c0, c1, a.w, b.w);
-        pc += __popc(b.x) + __popc(b.y) + __popc(b.z) + __popc(b.w);
-    }
-    pc += __shfl_xor_sync(0xffffffffu, pc, 1);
-    pc += __shfl_xor_sync(0xffffffffu, pc, 2);
-    int s0 = c0 << g, s1 = c1 << g;                 // row g is plane g
-    s0 += __shfl_xor_sync(0xffffffffu, s0, 4);  s1 += __shfl_xor_sync(0xffffffffu, s1, 4);
-    s0 += __shfl_xor_sync(0xffffffffu, s0, 8);  s1 += __shfl_xor_sync(0xffffffffu, s1, 8);
-    s0 += __shfl_xor_sync(0xffffffffu, s0, 16); s1 += __shfl_xor_sync(0xffffffffu, s1, 16);
-    const int pa = __shfl_sync(0xffffffffu, pc, (2 * t) * 4);
-    const int pb = __shfl_sync(0xffffffffu, pc, (2 * t + 1) * 4);
-    if (g == 0) {
-        const int i0 = base + 2 * t, i1 = i0 + 1;
-        if (i0 < n) { k_S[i0] = s0; k_pc[i0] = pa; }
-        if (i1 < n) { k_S[i1] = s1; k_pc[i1] = pb; }
-    }
-}
-__device__ __forceinline__ void code_tile_popc(const unsigned* __restrict__ planes, int pstride,
-                                               const int* __restrict__ codes, int cwords,
-                                               const int* k_v, int base, int n,
-                                               int* k_S, int* k_pc, int lane) {
-    const int g = lane >> 2, t = lane & 3;
-    const int v = (base + g < n) ? k_v[base + g] : k_v[base];
-    const unsigned* cw = reinterpret_cast<const unsigned*>(codes + (size_t)v * cwords);
-    int S = 0, pc = 0;
-    for (int w = t; w < cwords; w += 4) {
-        const unsigned b = __ldg(cw + w);
-        pc += __popc(b);
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) S += __popc(planes[j * pstride + w] & b) << j;
-    }
-    S += __shfl_xor_sync(0xffffffffu, S, 1);   pc += __shfl_xor_sync(0xffffffffu, pc, 1);
-    S += __shfl_xor_sync(0xffffffffu, S, 2);   pc += __shfl_xor_sync(0xffffffffu, pc, 2);
-    if (t == 0 && base + g < n) { k_S[base + g] = S; k_pc[base + g] = pc; }
-}
-
 // One warp, 16 candidates k_v[base..base+16). On return lanes with t == 0 hold,
 // for candidate base+g: r[0] = high-plane sum, r[1] = sum n, r[2] = low-plane sum;
 // and r[3..5] the same for candidate base+g+8.
@@ -792,6 +709,35 @@ __device__ __forceinline__ void tc8_tile(const unsigned char* __restrict__ X, in
     hA = c[0]; nA = c[1]; lA = la; hB = c[2]; nB = c[3]; lB = lb;
 }
 
+// 8-bit codes on the same int8 MMA, read as stored. Candidates on M (g, g+8),
+// the query's byte planes on N (0 = qq >> 8, 1 = ones, 2 = qq & 255). Lane (g, t)
+// loads 16 code bytes at 64k + 16t and the matching 16 bytes of its plane; the
+// first MMA takes words 0,1 of both, the second words 2,3, so both sides use one
+// permutation of the dimensions. Needs d % 64 == 0. Returns as tc8_tile.
+__device__ __forceinline__ void tc8b_tile(const unsigned char* __restrict__ X, int dim,
+                                          const unsigned* __restrict__ qb, int qbstride,
+                                          const int* k_v, int base, int n, int lane,
+                                          int& hA, int& nA, int& lA, int& hB, int& nB, int& lB) {
+    const int g = lane >> 2, t = lane & 3;
+    const int va = (base + g < n) ? k_v[base + g] : k_v[base];
+    const int vb = (base + g + 8 < n) ? k_v[base + g + 8] : k_v[base];
+    const uint4* pa = reinterpret_cast<const uint4*>(X + (size_t)va * (size_t)dim) + t;
+    const uint4* pb = reinterpret_cast<const uint4*>(X + (size_t)vb * (size_t)dim) + t;
+    const uint4* qp = reinterpret_cast<const uint4*>(qb + (g < TC8_COLS ? g : 0) * qbstride) + t;
+    int c[4] = {0, 0, 0, 0};
+    const int nk = dim >> 6;
+    for (int k = 0; k < nk; ++k) {
+        const uint4 xa = __ldg(pa + k * 4), xb = __ldg(pb + k * 4);
+        uint4 q = qp[k * 4];
+        if (g >= TC8_COLS) q = make_uint4(0, 0, 0, 0);
+        mma_u8(c, xa.x, xb.x, xa.y, xb.y, q.x, q.y);
+        mma_u8(c, xa.z, xb.z, xa.w, xb.w, q.z, q.w);
+    }
+    const int la = __shfl_down_sync(0xffffffffu, c[0], 1);
+    const int lb = __shfl_down_sync(0xffffffffu, c[2], 1);
+    hA = c[0]; nA = c[1]; lA = la; hB = c[2]; nB = c[3]; lB = lb;
+}
+
 template <typename XT>
 struct Resident { static const int BLOCKS = 10; };          // fp32 and fp16
 #ifndef NIB4_RESIDENT
@@ -800,6 +746,7 @@ struct Resident { static const int BLOCKS = 10; };          // fp32 and fp16
 template <> struct Resident<nib4> { static const int BLOCKS = NIB4_RESIDENT; };
 template <> struct Resident<nib2> { static const int BLOCKS = 12; };
 template <> struct Resident<nib1> { static const int BLOCKS = 12; };
+template <> struct Resident<nib8> { static const int BLOCKS = NIB4_RESIDENT; };
 
 template <int TEAM, typename XT, bool TCK>
 __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
@@ -861,27 +808,19 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
     // Tensor Core 4-bit path: the fresh candidates of one expansion and the
     // query's 12-bit nibble rows, 16-byte aligned for the uint4 loads.
     constexpr bool NIB4 = std::is_same<XT, nib4>::value;
-    const bool TC = NIB4 && TCK && tc4;   // compiled out of the CUDA-core instantiation
-    // Two-phase filter for fp32/fp16 corpora with sign codes (tc4 != 0 there
-    // means "two-phase on"); same kernel instantiation, same probe phase.
-    constexpr bool WIDE = std::is_same<XT, float>::value || std::is_same<XT, __half>::value;
-    const bool TP2 = WIDE && TCK && tc4 && codes;
+    constexpr bool U8 = std::is_same<XT, nib8>::value;
+    const bool TC = (NIB4 || U8) && TCK && tc4;   // compiled out of the CUDA-core instantiation
     int* k_v = nullptr; int* k_nidx = nullptr; int* k_slot = nullptr; int* k_st = nullptr;
-    int* k_S = nullptr; int* k_pc = nullptr;
     unsigned* qrow = nullptr;
     const int qstride = (dim >> 3) + 16;            // words a row, padded off the banks
     const int qbstride = (dim >> 2) + 8;            // int8 path: words a byte plane
-    const int pstride = cwords + 16;                // two-phase: words a query bit-plane
-    if (TC || TP2) {
+    if (TC) {
         size_t off = (size_t)((p_claim + nsort) - (unsigned char*)smem);
         off = (off + 15) & ~(size_t)15;
         k_v = (int*)(smem + off);
         k_nidx = k_v + nsort; k_slot = k_nidx + nsort; k_st = k_slot + nsort;
-        k_S = k_st + nsort; k_pc = k_S + nsort;
-        qrow = (unsigned*)(k_pc + nsort);             // 6 * nsort ints: still 16-aligned
+        qrow = (unsigned*)(k_st + nsort);
     }
-    __shared__ int s_ns;
-    __shared__ float s_pr;
     __shared__ int s_nc;
     __shared__ float s_tlo, s_tdel, s_tred[2][BLOCK / 32];
     __shared__ unsigned long long s_tsum;
@@ -938,6 +877,21 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
         __syncthreads();
         const float qlo = s_tlo, qinv = 1.f / s_tdel;
         unsigned long long part = 0ull;
+        if (U8) {
+            // byte planes in dimension order: word j holds dimensions 4j..4j+3
+            for (int w = tid; w < (dim >> 2); w += BLOCK) {
+                unsigned h = 0u, l = 0u;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float x = Qv[(size_t)q * dim + w * 4 + i];
+                    const int qq = min(4095, max(0, __float2int_rn((x - qlo) * qinv)));
+                    part += (unsigned)qq;
+                    h |= (unsigned)(qq >> 8) << (8 * i); l |= (unsigned)(qq & 255) << (8 * i);
+                }
+                qrow[0 * qbstride + w] = h; qrow[1 * qbstride + w] = 0x01010101u;
+                qrow[2 * qbstride + w] = l;
+            }
+        } else
         for (int w = tid; w < (dim >> 3); w += BLOCK) {
             unsigned r0 = 0u, r1 = 0u, r2 = 0u;
             #pragma unroll
@@ -949,7 +903,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                 r1 |= (unsigned)((qq >> 4) & 15) << (4 * i);
                 r2 |= (unsigned)(qq & 15) << (4 * i);
             }
-            if (tc4 == 2) {
+            if (tc4 >= 2) {      // tc4 == 3 (SynQ on CUDA cores, __dp4a) reads the same planes
                 // byte planes: word 2w = even coordinates, 2w+1 = odd
                 unsigned h0 = 0u, h1 = 0u, l0 = 0u, l1 = 0u;
                 #pragma unroll
@@ -969,38 +923,6 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
             }
         }
         atomicAdd(&s_tsum, part);
-        __syncthreads();
-    }
-    if (TP2) {
-        // q quantised to 8 bits over its own range, stored as 8 bit-planes; bit b
-        // of word w is dimension 32 w + b, as in the codes.
-        const int wid = tid >> 5, l32 = tid & 31;
-        float lo = FLT_MAX, hi = -FLT_MAX;
-        for (int t = tid; t < dim; t += BLOCK) {
-            const float x = Qv[(size_t)q * dim + t]; lo = fminf(lo, x); hi = fmaxf(hi, x);
-        }
-        for (int o = 16; o > 0; o >>= 1) {
-            lo = fminf(lo, __shfl_xor_sync(0xffffffffu, lo, o));
-            hi = fmaxf(hi, __shfl_xor_sync(0xffffffffu, hi, o));
-        }
-        if (l32 == 0) { s_tred[0][wid] = lo; s_tred[1][wid] = hi; }
-        __syncthreads();
-        if (tid == 0) {
-            for (int w = 1; w < BLOCK / 32; ++w) { lo = fminf(lo, s_tred[0][w]); hi = fmaxf(hi, s_tred[1][w]); }
-            s_tlo = lo; s_tdel = (hi > lo) ? (hi - lo) / 255.f : 1.f;
-        }
-        __syncthreads();
-        const float qlo = s_tlo, qinv = 1.f / s_tdel;
-        for (int w = wid; w < cwords; w += BLOCK / 32) {
-            const int i = w * 32 + l32;
-            int qq = 0;
-            if (i < dim) qq = min(255, max(0, __float2int_rn((Qv[(size_t)q * dim + i] - qlo) * qinv)));
-            #pragma unroll
-            for (int jj = 0; jj < 8; ++jj) {
-                const unsigned bits = __ballot_sync(0xffffffffu, (qq >> jj) & 1);
-                if (l32 == 0) qrow[jj * pstride + w] = bits;
-            }
-        }
         __syncthreads();
     }
     // <q, mu> and sum(q) are the same for every candidate of this query, so the
@@ -1045,7 +967,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                 const float gb = ((volatile float*)bound)[q];
                 if (gb < radius) radius = gb;
             }
-            const float limit = (radius == FLT_MAX) ? FLT_MAX : radius * (1.f + stop_eps);
+            const float limit = (radius == FLT_MAX) ? FLT_MAX : (radius >= 0.f ? radius * (1.f + stop_eps) : radius * (1.f - stop_eps));
             // The code filter needs this one, not the radius. The queue is a
             // frontier and not just a result list: a candidate worse than the
             // k-th best can still be the node that leads to a better one, and
@@ -1133,8 +1055,8 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
             __syncthreads();
         }
 
-        if (TC || TP2) {
-        // ---- Tensor Core expansion: decide every neighbour at once, one
+        if (TC) {
+        // ---- Tensor Core 4-bit expansion: decide every neighbour at once, one
         // thread each, then score the fresh ones eight to a warp. Same decisions
         // as the team loop below, in the same order per neighbour.
         if (tid == 0) s_nc = 0;
@@ -1161,12 +1083,13 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
             }
         }
         __syncthreads();
-        if (TC) {
+        {
             const int nc = s_nc, wid = tid >> 5, l32 = tid & 31;
             const float qlo = s_tlo, qdel = s_tdel;
-            const long long qsum8 = 8ll * (long long)s_tsum;
+            constexpr long long OFF = U8 ? 128ll : 8ll;
+            const long long qsum8 = OFF * (long long)s_tsum;
             auto finish = [&](int idx, long long S, long long sn_raw) {
-                const long long sn = sn_raw - 8ll * dim;
+                const long long sn = sn_raw - OFF * dim;
                 const float acc = qlo * (float)sn + qdel * (float)(S - qsum8);
                 const int v = k_v[idx];
                 const float d = 1.f - (xscale ? xscale[v] : 1.f) * acc;
@@ -1179,11 +1102,84 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                 const int ni = k_nidx[idx];
                 c_id[ni] = v; c_d[ni] = d; c_l[ni] = plin;
             };
-            if (tc4 == 2) {
+            if (tc4 == 3) {
+                // tc4 == 3: the SynQ score on CUDA cores. The same integers the
+                // int8 MMA produces -- per candidate h = sum (qq>>8)*n, l = sum
+                // (qq&255)*n, sn = sum n over the same byte planes and the same
+                // nibble widening (w & 0x0F0F0F0F even, (w>>4) & 0x0F0F0F0F odd) --
+                // each from __dp4a (4 u8 x u8 MACs a lane-instruction), then the
+                // same finish(256 h + l, sn). Exact integer arithmetic, so the
+                // distance is bitwise the MMA path's.
+                // Mapping: a team of T lanes per candidate (T = the largest power
+                // of two <= min(32, d/32): every lane owns whole 16-byte code
+                // loads), teams take up to 4 candidates each and keep the query
+                // words they loaded from shared memory in registers across them
+                // (shared-load traffic / 4: without the reuse the 64 B of query
+                // planes a lane reads per 16 B of code made the loop LDS-bound).
+                // Partial sums are packed (S << 16 | sn) into one 64-bit value so
+                // the butterfly reduction is one 64-bit shuffle a step, not three.
+                const int nu = dim >> 5;                          // uint4 code loads a row
+                int T = 4; while (T < 32 && 2 * T <= nu) T <<= 1;
+                const int NT = BLOCK / T, tm = tid / T, ln = tid % T;
+                int rc = (nc + NT - 1) / NT; rc = rc < 1 ? 1 : (rc > 4 ? 4 : rc);
+                const uint4* hp = reinterpret_cast<const uint4*>(qrow);                  // plane 0: qq >> 8
+                const uint4* lp = reinterpret_cast<const uint4*>(qrow + 2 * qbstride);   // plane 2: qq & 255
+                const unsigned char* Xb = reinterpret_cast<const unsigned char*>(X);
+                const size_t rowb = (size_t)(dim >> 1);
+                for (int cb = 0; cb < nc; cb += NT * rc) {        // uniform trip count
+                    const uint4* xp[4]; bool ok[4];
+                    unsigned S[4] = {0u, 0u, 0u, 0u}, N[4] = {0u, 0u, 0u, 0u};
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const int idx = cb + tm * rc + r;
+                        ok[r] = (r < rc) && (idx < nc);
+                        xp[r] = reinterpret_cast<const uint4*>(Xb + (size_t)(ok[r] ? k_v[idx] : k_v[0]) * rowb);
+                    }
+                    for (int u = ln; u < nu; u += T) {
+                        const uint4 h0 = hp[2 * u], h1 = hp[2 * u + 1];
+                        const uint4 l0 = lp[2 * u], l1 = lp[2 * u + 1];
+                        const unsigned hw[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+                        const unsigned lw[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
+                        uint4 cv[4];
+                        #pragma unroll
+                        for (int r = 0; r < 4; ++r) cv[r] = ok[r] ? __ldg(xp[r] + u) : make_uint4(0u, 0u, 0u, 0u);
+                        #pragma unroll
+                        for (int r = 0; r < 4; ++r) {
+                            if (!ok[r]) continue;
+                            const unsigned cw[4] = {cv[r].x, cv[r].y, cv[r].z, cv[r].w};
+                            unsigned h = 0u, l = 0u, sb = 0u;
+                            #pragma unroll
+                            for (int j2 = 0; j2 < 4; ++j2) {
+                                const unsigned e = cw[j2] & 0x0F0F0F0Fu, o = (cw[j2] >> 4) & 0x0F0F0F0Fu;
+                                h = __dp4a(e, hw[2 * j2], h); h = __dp4a(o, hw[2 * j2 + 1], h);
+                                l = __dp4a(e, lw[2 * j2], l); l = __dp4a(o, lw[2 * j2 + 1], l);
+                                sb += e + o;                      // bytes <= 4 * 30: no carry
+                            }
+                            S[r] += 256u * h + l;
+                            N[r] = __dp4a(sb, 0x01010101u, N[r]);
+                        }
+                    }
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        // S <= 4095 * 15 * d < 2^28 and sn <= 15 d < 2^16 for d <= 4096
+                        // (host-checked), all partials >= 0: the packed sum is exact.
+                        unsigned long long pk = ((unsigned long long)S[r] << 16) | (unsigned long long)N[r];
+                        for (int off = T >> 1; off > 0; off >>= 1)
+                            pk += __shfl_xor_sync(0xffffffffu, pk, off);
+                        const int idx = cb + tm * rc + r;
+                        if (ln == 0 && ok[r])
+                            finish(idx, (long long)(pk >> 16), (long long)(pk & 0xFFFFull));
+                    }
+                }
+            } else if (tc4 == 2) {
                 for (int base = wid * 16; base < nc; base += (BLOCK / 32) * 16) {
                     int hA, nA, lA, hB, nB, lB;
-                    tc8_tile(reinterpret_cast<const unsigned char*>(X), dim, qrow, qbstride,
-                             k_v, base, nc, l32, hA, nA, lA, hB, nB, lB);
+                    if (U8)
+                        tc8b_tile(reinterpret_cast<const unsigned char*>(X), dim, qrow, qbstride,
+                                  k_v, base, nc, l32, hA, nA, lA, hB, nB, lB);
+                    else
+                        tc8_tile(reinterpret_cast<const unsigned char*>(X), dim, qrow, qbstride,
+                                 k_v, base, nc, l32, hA, nA, lA, hB, nB, lB);
                     if ((l32 & 3) == 0) {
                         const int g = l32 >> 2;
                         if (base + g < nc)     finish(base + g, 256ll * hA + lA, nA);
@@ -1204,90 +1200,6 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                             finish(idx, 256ll * rr[0] + 16ll * rr[1] + (long long)rr[2], rr[3]);
                         }
                     }
-                }
-            }
-        } else {
-            // ---- fp32/fp16 two-phase: estimate the fresh candidates from their
-            // sign codes, then give the exact distance only to the survivors,
-            // packed densely onto the teams.
-            const int nc = s_nc, wid = tid >> 5, l32 = tid & 31;
-            const float cinit = d_cinit;
-            const bool have_rad = (s_rad != FLT_MAX);
-            // Before the queue holds k entries there is no radius and every fresh
-            // neighbour of a branch's first expansion would be scored exactly.
-            // With cinit >= 0 the estimates supply a provisional one: R* = the
-            // kr-th smallest of the queue's exact distances and the candidates'
-            // estimates; skip when est > R* (1 + eps) + cinit.
-            const bool estimated = nc > 0 && (have_rad || cinit >= 0.f);
-            if (tid == 0) { s_ns = 0; s_pr = FLT_MAX; }
-            if (estimated) {
-                const bool use_mma = SWANN_HAS_MMA80 && d_code_engine == 0 && (cwords % 16) == 0;
-                for (int base = wid * 8; base < nc; base += (BLOCK / 32) * 8) {
-                    if (use_mma) code_tile_mma(qrow, pstride, codes, cwords, k_v, base, nc, k_S, k_pc, l32);
-                    else         code_tile_popc(qrow, pstride, codes, cwords, k_v, base, nc, k_S, k_pc, l32);
-                }
-                __syncthreads();
-                float est = FLT_MAX;
-                if (tid < nc) {
-                    const float sset = s_tlo * (float)k_pc[tid] + s_tdel * (float)k_S[tid];
-                    est = 1.f - (alpha[k_v[tid]] * (2.f * sset - s_qsum) + s_qmu);
-                }
-                float thr = s_rad + cmargin;
-                if (!have_rad) {
-                    if (tid < nc) k_pc[tid] = __float_as_int(est);   // own slot only
-                    __syncthreads();
-                    const int kr = (kstop < L) ? kstop : L;
-                    #pragma unroll 1
-                    for (int e = tid; e < L + nc; e += BLOCK) {
-                        const bool isq = e < L;
-                        if (isq && s_id[e] < 0) continue;
-                        const float x = isq ? s_d[e] : __int_as_float(k_pc[e - L]);
-                        int r = 0;
-                        #pragma unroll 1
-                        for (int i = 0; i < L; ++i)
-                            if (s_id[i] >= 0 && (s_d[i] < x || (s_d[i] == x && i < e))) ++r;
-                        #pragma unroll 1
-                        for (int i = 0; i < nc; ++i) {
-                            const float y = __int_as_float(k_pc[i]);
-                            if (y < x || (y == x && i + L < e)) ++r;
-                        }
-                        if (r == kr - 1) s_pr = x;
-                    }
-                    __syncthreads();
-                    thr = (s_pr == FLT_MAX) ? FLT_MAX : s_pr * (1.f + fmaxf(stop_eps, 0.f)) + cinit;
-                }
-                bool survive = false;
-                if (tid < nc) {
-                    if (est > thr) {
-                        // never read: a slot this branch took is handed back as
-                        // stale, as in the one-phase filter, and nothing is queued
-                        atomicAdd(&ctr[10], 1);
-                        const int slot = k_slot[tid];
-                        if (slot >= 0 && k_st[tid] == CACHE_MINE) ((volatile int*)cid)[slot] = 0;
-                    } else {
-                        survive = true;
-                    }
-                }
-                __syncthreads();                           // k_S is read above, reused below
-                if (survive) k_S[atomicAdd(&s_ns, 1)] = tid;
-            } else if (tid == 0) {
-                s_ns = nc;
-            }
-            __syncthreads();
-            const int ns = s_ns;
-            for (int r = team; r < ns; r += nteams) {
-                const int k = estimated ? k_S[r] : r;
-                const int v = k_v[k], slot = k_slot[k];
-                const float d = team_dist<TEAM, XT>(sq, row_ptr<XT>(X, (size_t)v, dim),
-                                                    dim, metric, lane, tmask, 1.f);
-                if (lane == 0) {
-                    if (slot >= 0 && k_st[k] == CACHE_MINE) {
-                        cache_publish(cid, cdd, slot, v, cache_epoch, d);
-                        atomicAdd(&ctr[5], 1);
-                    }
-                    atomicAdd(&ctr[1], 1);
-                    const int ni = k_nidx[k];
-                    c_id[ni] = v; c_d[ni] = d; c_l[ni] = plin;
                 }
             }
         }
@@ -1337,7 +1249,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                                 est = __shfl_sync(tmask, est, 0, TEAM);
                                 skip = (s_rad != FLT_MAX) && (est > s_rad + cmargin);
                                 if (skip && lane == 0) {
-                                    atomicAdd(&ctr[10], 1);
+                                    atomicAdd(&ctr[3], 1);
                                     // A slot taken and then not evaluated would
                                     // stay reserved for the rest of the search,
                                     // closing a node nobody ever computed. Give
@@ -1543,41 +1455,16 @@ static inline size_t shmem_init(int dim, int V, size_t qb) {
     int nsort = 2; while (nsort < V && nsort < MAXD) nsort <<= 1;
     return (size_t)dim * qb + (size_t)nsort * (4 + 4 + 1);
 }
-// Tensor Core 4-bit expansion: -1 auto, 0 off, 1 int4 MMA, 2 int8 MMA.
-// auto picks what the GPU runs natively (SASS, nvcc 12.8): int4 on sm_80..89,
-// int8 from sm_90 (where ptxas lowers .u4 to two IMMA.U8 plus a dozen ALU ops),
-// and CUDA cores below sm_80, which has neither form. auto also falls back to
-// the CUDA-core path silently when the corpus does not fit the TC path; an
-// explicit mode is an error then.
-static int g_tc4 = -1;
-static void set_tc4(int64_t on) { g_tc4 = (int)on; }
-static int device_sm() {
-    static int sm = -1;
-    if (sm < 0) {
-        int dev = 0; C10_CUDA_CHECK(cudaGetDevice(&dev));
-        cudaDeviceProp p; C10_CUDA_CHECK(cudaGetDeviceProperties(&p, dev));
-        sm = p.major * 10 + p.minor;
-    }
-    return sm;
+static int g_tc4 = 0;                  // Tensor Core 4-bit expansion, set from Python
+static void set_tc4(int64_t on) {
+    TORCH_CHECK(on >= 0 && on <= 3, "set_tc4: 0 CUDA cores (float unpack), 1 int4 MMA, 2 int8 MMA (SynQ), 3 SynQ on CUDA cores (__dp4a)");
+    g_tc4 = (int)on;
 }
-static int g_tp2 = -1;                 // fp32/fp16 two-phase TC filter: -1 auto (on), 0 off
-static void set_two_phase(int64_t on) { g_tp2 = (int)on; }
-static void set_code_engine(int64_t e) {
-    const int v = (int)e; C10_CUDA_CHECK(cudaMemcpyToSymbol(d_code_engine, &v, sizeof(int)));
-}
-static void set_cinit(double c) {
-    static float last = -2.f; const float v = (float)c;
-    if (v != last) { C10_CUDA_CHECK(cudaMemcpyToSymbol(d_cinit, &v, sizeof(float))); last = v; }
-}
-static int tc4_auto() { const int sm = device_sm(); return sm < 80 ? 0 : (sm < 90 ? 1 : 2); }
-static int64_t tc4_mode() { return g_tc4 < 0 ? tc4_auto() : g_tc4; }
-static inline size_t shmem_tc4(int dim, int Dmax, int cwords = 0) {
+static inline size_t shmem_tc4(int dim, int Dmax) {
     int nsort = 2; while (nsort < Dmax && nsort < MAXD) nsort <<= 1;
     const size_t u4 = (size_t)TC4_ROWS * ((dim >> 3) + 16) * 4;
     const size_t u8 = (size_t)TC8_COLS * ((dim >> 2) + 8) * 4;
-    const size_t b1 = (size_t)8 * (cwords + 16) * 4;          // two-phase query bit-planes
-    size_t q = u4 > u8 ? u4 : u8; if (b1 > q) q = b1;
-    return 16 + (size_t)nsort * 6 * 4 + q;
+    return 16 + (size_t)nsort * 4 * 4 + (u4 > u8 ? u4 : u8);
 }
 static inline size_t shmem_advance(int dim, int Dmax, int L, size_t qb) {
     int nsort = 2; while (nsort < Dmax && nsort < MAXD) nsort <<= 1;
@@ -1611,6 +1498,9 @@ static inline size_t shmem_advance(int dim, int Dmax, int L, size_t qb) {
         else if ((XBITS) == 4)                                                         \
             DISPATCH_T(nib4, TEAMVAR, KERNEL, GRID, SHMEM, STREAM,                     \
                        (nib4*)(X).data_ptr<uint8_t>(), __VA_ARGS__);                   \
+        else if ((XBITS) == 8)                                                         \
+            DISPATCH_T(nib8, TEAMVAR, KERNEL, GRID, SHMEM, STREAM,                     \
+                       (nib8*)(X).data_ptr<uint8_t>(), __VA_ARGS__);                   \
         else if ((XBITS) == 1)                                                         \
             DISPATCH_T(nib1, TEAMVAR, KERNEL, GRID, SHMEM, STREAM,                     \
                        (nib1*)(X).data_ptr<uint8_t>(), __VA_ARGS__);                   \
@@ -1625,8 +1515,8 @@ static inline size_t shmem_advance(int dim, int Dmax, int L, size_t qb) {
 // A packed row holds 8 / bits values a byte, so the dimension is not the row.
 static int narrow_dim(const torch::Tensor& X, int64_t xbits) {
     if (X.scalar_type() != torch::kByte) return (int)X.size(1);
-    TORCH_CHECK(xbits == 1 || xbits == 2 || xbits == 4,
-                "a uint8 corpus needs xbits of 1, 2 or 4; got ", xbits);
+    TORCH_CHECK(xbits == 1 || xbits == 2 || xbits == 4 || xbits == 8,
+                "a uint8 corpus needs xbits of 1, 2, 4 or 8; got ", xbits);
     return (int)X.size(1) * (int)(8 / xbits);
 }
 
@@ -1751,24 +1641,17 @@ void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
                     "cache: contiguous int32 / float32");
         TORCH_CHECK((Hc & (Hc - 1)) == 0, "cache size must be a power of two");
     }
-    int tc4 = (xbits == 4 && X.scalar_type() == torch::kUInt8) ? (int)tc4_mode() : 0;
+    int tc4 = ((xbits == 4 || xbits == 8) && X.scalar_type() == torch::kUInt8) ? g_tc4 : 0;
+    if (xbits == 8 && tc4) tc4 = 2;          // 8-bit codes have only the int8 MMA form
     if (tc4) {
-        const bool fits = dim % 128 == 0 && metric == METRIC_IP && codes.numel() == 0;
-        if (g_tc4 < 0) {
-            if (!fits) tc4 = 0;                       // auto: quietly take the CUDA-core path
-        } else {
-            TORCH_CHECK(device_sm() >= 80, "Tensor Core 4-bit path needs sm_80 or newer");
-            TORCH_CHECK(dim % 128 == 0, "the Tensor Core 4-bit path needs d % 128 == 0");
-            TORCH_CHECK(metric == METRIC_IP, "the Tensor Core 4-bit path is inner product only");
-            TORCH_CHECK(codes.numel() == 0, "the Tensor Core 4-bit path does not take a sign-code filter");
-        }
+        TORCH_CHECK(dim % (xbits == 8 ? 64 : 128) == 0,
+                    "the Tensor Core narrow path needs d % 128 == 0 (4-bit) or d % 64 == 0 (8-bit)");
+        TORCH_CHECK(metric == METRIC_IP, "the Tensor Core 4-bit path is inner product only");
+        TORCH_CHECK(codes.numel() == 0, "the Tensor Core 4-bit path does not take a sign-code filter");
+        // the __dp4a scorer packs sn into 16 bits for its reduction
+        TORCH_CHECK(tc4 != 3 || dim <= 4096, "set_tc4(3) (integer SynQ) supports d <= 4096");
     }
-    // fp32/fp16 with sign codes: the two-phase filter, on the Tensor Core kernel.
-    if (!tc4 && codes.numel() && metric == METRIC_IP && g_tp2 != 0 &&
-        (X.scalar_type() == torch::kFloat32 || X.scalar_type() == torch::kHalf))
-        tc4 = 1;
-    const int cw_tc = codes.numel() ? (int)codes.size(1) : 0;
-    const size_t shm = shmem_advance(dim, Dmax, L, qbytes(X)) + (tc4 ? shmem_tc4(dim, Dmax, cw_tc) : 0);
+    const size_t shm = shmem_advance(dim, Dmax, L, qbytes(X)) + (tc4 ? shmem_tc4(dim, Dmax) : 0);
     TORCH_CHECK(shm <= 48u * 1024u, "advance needs ", shm, " B of shared memory; the "
                 "per-block default is 48 KB. Lower L or the dimension.");
     const int nact = (int)active.numel();
@@ -1881,7 +1764,7 @@ __device__ __forceinline__ unsigned fkey(float f) {
 __global__ void __launch_bounds__(RR_BLOCK)
 rerank_kernel(const int* __restrict__ ids, const float* __restrict__ dist, int n,
               const __half* __restrict__ Xf, const float* __restrict__ Qv, int dim,
-              int depth, int k, int* __restrict__ out_ids, float* __restrict__ out_d, int mma) {
+              int depth, int k, int* __restrict__ out_ids, float* __restrict__ out_d) {
     __shared__ unsigned long long key[RR_MAXN];
     __shared__ float rd[64];
     __shared__ int   ri[64];
@@ -1920,76 +1803,8 @@ rerank_kernel(const int* __restrict__ ids, const float* __restrict__ dist, int n
     __syncthreads();
     rr_sort(key, np, tid);
     const int nd = min(depth, min(np, 64));
-    const int wid = tid >> 5, lane = tid & 31;
-    if (mma) {
-    // 3') exact distance on the Tensor Cores: mma.m16n8k16 f16 -> f32, eight head
-    // candidates a warp. A row 0 = fp16(q), row 1 = fp16(q - fp16(q)) -- together
-    // close to the fp32 query -- and B column g = candidate g's fp16 row, which is
-    // already the col-major layout. Lane (g, t) loads one uint4 (dims k0+8t..+7)
-    // and feeds two MMAs: b0/b1 = dims 8t+{0,1}/{2,3}, then {4,5}/{6,7}; a0/a2 of
-    // rows 0 and 1 are the same dims of the query, so both sides agree on k.
-    const int g = lane >> 2, t = lane & 3;
-    const float* qv = Qv + (size_t)q * dim;
-    for (int tile = wid; tile * 8 < nd; tile += RR_BLOCK / 32) {
-        const int c = tile * 8 + g;
-        const unsigned long long a = (c < nd) ? key[c] : ~0ull;
-        const bool ok = (a != ~0ull);
-        const int idc = ok ? (int)(a & 0xffffffffull) : (int)(key[0] & 0xffffffffull);
-        const __half* x = Xf + (size_t)idc * dim;
-        float acc[4] = {0.f, 0.f, 0.f, 0.f};
-        for (int k0 = 0; k0 < dim; k0 += 32) {
-            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(x + k0 + 8 * t));
-            unsigned A[4] = {0u, 0u, 0u, 0u};
-            if (g < 2) {
-                const float4 qa = __ldg(reinterpret_cast<const float4*>(qv + k0 + 8 * t));
-                const float4 qb = __ldg(reinterpret_cast<const float4*>(qv + k0 + 8 * t + 4));
-                const float f[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    __half2 h = __floats2half2_rn(f[2 * j], f[2 * j + 1]);
-                    if (g == 1) h = __floats2half2_rn(f[2 * j] - __low2float(h), f[2 * j + 1] - __high2float(h));
-                    A[j] = *reinterpret_cast<unsigned*>(&h);
-                }
-            }
-            
-#if SWANN_HAS_MMA80
-asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                         : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
-                         : "r"(A[0]), "r"(0u), "r"(A[1]), "r"(0u), "r"(raw.x), "r"(raw.y));
-#else
-__trap();
-#endif
-
-            
-#if SWANN_HAS_MMA80
-asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                         : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
-                         : "r"(A[2]), "r"(0u), "r"(A[3]), "r"(0u), "r"(raw.z), "r"(raw.w));
-#else
-__trap();
-#endif
-
-        }
-        // row 0 (lanes 0..3) + row 1 (lanes 4..7): columns 2t, 2t+1
-        const float l0 = __shfl_sync(0xffffffffu, acc[0], 4 + t);
-        const float l1 = __shfl_sync(0xffffffffu, acc[1], 4 + t);
-        if (g == 0) {
-            #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int cc = tile * 8 + 2 * t + h;
-                if (cc < nd) {
-                    const unsigned long long ah = key[cc];
-                    const bool okh = (ah != ~0ull);
-                    rd[cc] = okh ? 1.f - (h ? acc[1] + l1 : acc[0] + l0) : FLT_MAX;
-                    ri[cc] = okh ? (int)(ah & 0xffffffffull) : -1;
-                }
-            }
-        }
-    }
-    } else {
     // 3) exact distance of the head, one warp a candidate, 16-byte loads
+    const int wid = tid >> 5, lane = tid & 31;
     for (int c = wid; c < nd; c += RR_BLOCK / 32) {
         const unsigned long long a = key[c];
         float acc = 0.f;
@@ -2012,7 +1827,6 @@ __trap();
         }
         if (lane == 0) { rd[c] = (id >= 0) ? 1.f - acc : FLT_MAX; ri[c] = id; }
     }
-    }
     __syncthreads();
     // 4) k best of the head by exact distance (ties by id), selection in thread 0
     if (tid == 0) {
@@ -2030,7 +1844,7 @@ __trap();
 }
 
 std::vector<at::Tensor> rerank_fused(at::Tensor ids, at::Tensor dist, at::Tensor Xf,
-                                     at::Tensor Qv, int64_t depth, int64_t k, int64_t mma) {
+                                     at::Tensor Qv, int64_t depth, int64_t k) {
     TORCH_CHECK(ids.is_cuda() && ids.scalar_type() == at::kInt && ids.dim() == 2, "ids: cuda int32 [Q, n]");
     TORCH_CHECK(dist.scalar_type() == at::kFloat && dist.sizes() == ids.sizes(), "dist: float [Q, n]");
     TORCH_CHECK(Xf.scalar_type() == at::kHalf && Xf.is_contiguous(), "Xf: contiguous fp16");
@@ -2045,7 +1859,7 @@ std::vector<at::Tensor> rerank_fused(at::Tensor ids, at::Tensor dist, at::Tensor
     rerank_kernel<<<Q, RR_BLOCK, 0, at::cuda::getCurrentCUDAStream()>>>(
         ids.data_ptr<int>(), dist.data_ptr<float>(), n,
         (const __half*)Xf.data_ptr<at::Half>(), Qv.data_ptr<float>(), dim,
-        (int)depth, (int)k, oi.data_ptr<int>(), od.data_ptr<float>(), (int)(mma && device_sm() >= 80));
+        (int)depth, (int)k, oi.data_ptr<int>(), od.data_ptr<float>());
     C10_CUDA_CHECK(cudaGetLastError());
     return {oi, od};
 }
@@ -2168,6 +1982,7 @@ static std::vector<int64_t> occupancy(int64_t dim, int64_t Dmax, int64_t L,
     if (dtype == "float")       { PICK(float) }
     else if (dtype == "half")   { PICK(__half) }
     else if (xbits == 4)        { PICK(nib4) }
+    else if (xbits == 8)        { PICK(nib8) }
     else if (xbits == 1)        { PICK(nib1) }
     else                        { PICK(nib2) }
 #undef PICK
@@ -2200,11 +2015,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     mod.def("init_states", &init_states, "initialise per-branch search states");
     mod.def("advance",     &advance,     "advance each branch by delta expansions");
     mod.def("rerank_fused", &rerank_fused, "dedup + narrow top-depth + fp16 rescore + top-k, one block per query");
-    mod.def("set_tc4",     &set_tc4,     "4-bit expansion on Tensor Cores: -1 auto, 0 off, 1 int4 MMA (native sm_80-89), 2 int8 MMA (native sm_80+)");
-    mod.def("set_two_phase", &set_two_phase, "fp32/fp16 sign-code filter as two-phase TC expansion: -1 auto (on), 0 the one-phase CUDA-core filter");
-    mod.def("set_code_engine", &set_code_engine, "two-phase code estimate: 0 binary MMA where available, 1 CUDA-core popc");
-    mod.def("set_cinit", &set_cinit, "provisional-radius slack for a branch's first expansion; < 0 disables");
-    mod.def("tc4_mode",    &tc4_mode,    "the 4-bit Tensor Core mode in effect on this GPU (auto resolved)");
+    mod.def("set_tc4",     &set_tc4,     "4-bit expansion on Tensor Cores: 0 off, 1 int4 MMA (native on sm_80), 2 int8 MMA (native on sm_80/90/120)");
     mod.def("merge_branches", &merge_branches,
             "dedup by id and take the k nearest, one block per query");
     mod.def("occupancy", &occupancy,

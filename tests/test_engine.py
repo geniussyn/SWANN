@@ -1,9 +1,7 @@
-"""Stage 1 acceptance: the engine means what the design says it means.
-
-The checks are the design document's own minimum set -- agreement with a CPU
-local search and with brute force, reproducible tie-breaks, valid ids, visited
-overflow reported rather than swallowed, branch merging -- plus the probe/resume
-equivalence that stage 2 is built on and that costs nothing to assert now.
+"""The search engine means what it says: agreement with a CPU local search
+(swann.refcpu) and with brute force, reproducible tie-breaks, valid ids, visited
+overflow reported rather than swallowed, branch merging, resume equivalence, and
+the 4-bit packed path's contract.
 
 Run: python tests/test_engine.py     (or pytest tests/test_engine.py)
 """
@@ -14,7 +12,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from swann import engine, refcpu                                   # noqa: E402
+from swann import engine, refcpu                                    # noqa: E402
 
 DEV = "cuda"
 TEAMS = (4, 8, 16, 32)
@@ -599,13 +597,13 @@ def test_narrow_contract_is_enforced():
         raise AssertionError(f"{part}: accepted")
 
     refuses("xbits", X=P, Qv=Qr, xscale=sc, xbits=3)
-    refuses("xbits", X=P, Qv=Qr, xscale=sc, xbits=8)
+    refuses("xbits", X=P, Qv=Qr, xscale=sc, xbits=6)
     refuses("inner-product", X=P, Qv=Qr, xscale=sc, xbits=4,
             metric=engine.METRIC_L2)
     refuses("xscale", X=P, Qv=Qr, xscale=sc[:32].contiguous(), xbits=4)
     refuses("xscale", X=P, Qv=Qr, xscale=sc.double(), xbits=4)
     refuses("xscale is only for", X=Xg, Qv=Xg[:4].contiguous(), xscale=sc)
-    for bits, part in ((3, "bits must be"), (8, "bits must be")):
+    for bits, part in ((3, "bits must be"), (6, "bits must be")):
         try:
             engine.pack_narrow(Xg, bits)
         except ValueError as e:
@@ -658,7 +656,7 @@ def test_duplicate_seeds_keep_the_lowest_lineage():
     parent -- then ran a different search. It reproduced on 3 runs in 13 at team
     8 and 10 in 13 at team 16, and not at all at team 4 or 32, because those are
     the team sizes that put the two duplicate slots in one warp or in different
-    `base` iterations. bench/repro_rr_nondeterminism.py has the narrowing.
+    `base` iterations.
 
     So this asserts the rule and not just stability: the surviving label is the
     lowest index, which is a property of the seed list and of nothing else. That
