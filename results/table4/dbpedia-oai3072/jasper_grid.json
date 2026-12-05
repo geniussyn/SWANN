@@ -1,0 +1,357 @@
+{
+ "corpus": "dbpedia-oai3072",
+ "source": "jasper",
+ "n": 998000,
+ "d": 3072,
+ "nq": 400,
+ "distance": "l2",
+ "subset": 0,
+ "build_s": 114.96916081104428,
+ "R": 64,
+ "alpha": 1.2,
+ "graph_file": "/root/swann_data/dbpedia-oai3072/jasper_l2_R64_a1.2.jasper",
+ "rabitq_build_s": {
+  "4": 13.955570504069328
+ },
+ "frontier": [
+  {
+   "arm": "fp16",
+   "beam_width": 10,
+   "recall_tie": 0.8875,
+   "qps_total": 169246.32190856137,
+   "search_ms": 2.363419160246849
+  },
+  {
+   "arm": "fp16",
+   "beam_width": 16,
+   "recall_tie": 0.9222500000000001,
+   "qps_total": 112878.08984113109,
+   "search_ms": 3.5436460748314857
+  },
+  {
+   "arm": "fp16",
+   "beam_width": 24,
+   "recall_tie": 0.9442499999999999,
+   "qps_total": 75798.95011036597,
+   "search_ms": 5.277117947116494
+  },
+  {
+   "arm": "fp16",
+   "beam_width": 32,
+   "recall_tie": 0.9557499999999999,
+   "qps_total": 57604.99792546661,
+   "search_ms": 6.943841930478811
+  },
+  {
+   "arm": "fp16",
+   "beam_width": 48,
+   "recall_tie": 0.96325,
+   "qps_total": 41289.68318218502,
+   "search_ms": 9.687650017440319
+  },
+  {
+   "arm": "fp16",
+   "beam_width": 64,
+   "recall_tie": 0.9702500000000001,
+   "qps_total": 31228.372068200668,
+   "search_ms": 12.808864936232567
+  },
+  {
+   "arm": "fp16",
+   "beam_width": 96,
+   "recall_tie": 0.9784999999999999,
+   "qps_total": 24236.203469979257,
+   "search_ms": 16.504235100001097
+  },
+  {
+   "arm": "fp16",
+   "beam_width": 128,
+   "recall_tie": 0.9810000000000001,
+   "qps_total": 19969.34204224901,
+   "search_ms": 20.030705025419593
+  },
+  {
+   "arm": "fp16",
+   "beam_width": 192,
+   "recall_tie": 0.9830000000000001,
+   "qps_total": 14709.939560439514,
+   "search_ms": 27.192497858777642
+  },
+  {
+   "arm": "fp16",
+   "beam_width": 256,
+   "recall_tie": 0.98375,
+   "qps_total": 11632.744015930075,
+   "search_ms": 34.385696053504944
+  },
+  {
+   "arm": "fp16",
+   "beam_width": 384,
+   "recall_tie": 0.9867500000000001,
+   "qps_total": 8269.922179536006,
+   "search_ms": 48.36804885417223
+  },
+  {
+   "arm": "fp16",
+   "beam_width": 512,
+   "recall_tie": 0.9892500000000001,
+   "qps_total": 6186.66738035952,
+   "search_ms": 64.65516495518386
+  },
+  {
+   "arm": "rabitq-4",
+   "beam_width": 10,
+   "recall_tie": 0.8735,
+   "qps_total": 152804.49693361376,
+   "search_ms": 2.6177240069955587
+  },
+  {
+   "arm": "rabitq-4",
+   "beam_width": 16,
+   "recall_tie": 0.9172499999999999,
+   "qps_total": 106733.92560551463,
+   "search_ms": 3.747636917978525
+  },
+  {
+   "arm": "rabitq-4",
+   "beam_width": 24,
+   "recall_tie": 0.9367500000000001,
+   "qps_total": 78527.1754272976,
+   "search_ms": 5.093778017908335
+  },
+  {
+   "arm": "rabitq-4",
+   "beam_width": 32,
+   "recall_tie": 0.9534999999999999,
+   "qps_total": 61709.0431088721,
+   "search_ms": 6.482032127678394
+  },
+  {
+   "arm": "rabitq-4",
+   "beam_width": 48,
+   "recall_tie": 0.9634999999999999,
+   "qps_total": 44506.951152705136,
+   "search_ms": 8.987360168248415
+  },
+  {
+   "arm": "rabitq-4",
+   "beam_width": 64,
+   "recall_tie": 0.96875,
+   "qps_total": 28191.15828948861,
+   "search_ms": 14.188845874741673
+  },
+  {
+   "arm": "rabitq-4",
+   "beam_width": 96,
+   "recall_tie": 0.97875,
+   "qps_total": 22555.396744047233,
+   "search_ms": 17.73411501199007
+  },
+  {
+   "arm": "rabitq-4",
+   "beam_width": 128,
+   "recall_tie": 0.9812500000000002,
+   "qps_total": 18834.171459248842,
+   "search_ms": 21.237992914393544
+  },
+  {
+   "arm": "rabitq-4",
+   "beam_width": 192,
+   "recall_tie": 0.9830000000000001,
+   "qps_total": 18248.252739332675,
+   "search_ms": 21.91990683786571
+  },
+  {
+   "arm": "rabitq-4",
+   "beam_width": 256,
+   "recall_tie": 0.9832500000000001,
+   "qps_total": 14549.71366233428,
+   "search_ms": 27.4919499643147
+  },
+  {
+   "arm": "rabitq-4",
+   "beam_width": 384,
+   "recall_tie": 0.9865,
+   "qps_total": 10257.643016664664,
+   "search_ms": 38.99531299248338
+  },
+  {
+   "arm": "rabitq-4",
+   "beam_width": 512,
+   "recall_tie": 0.9892500000000001,
+   "qps_total": 10128.537713658576,
+   "search_ms": 39.49237405322492
+  }
+ ],
+ "rows": [
+  {
+   "batch": 1,
+   "target": 0.95,
+   "arm": "fp16",
+   "beam_width": 32,
+   "recall_tie": 0.9557499999999999,
+   "qps_whole": 57604.99792546661,
+   "lat_mean_ms": 1.9656730090500787,
+   "lat_p50_ms": 1.946851029060781,
+   "lat_p95_ms": 2.2728953976184116,
+   "lat_p99_ms": 2.7914677490480235,
+   "n_batches": 2000,
+   "qps": 513.6499840372634
+  },
+  {
+   "batch": 1,
+   "target": 0.95,
+   "arm": "fp16",
+   "beam_width": 48,
+   "recall_tie": 0.96325,
+   "qps_whole": 41289.68318218502,
+   "lat_mean_ms": 2.753217500401661,
+   "lat_p50_ms": 2.7570335660129786,
+   "lat_p95_ms": 3.0829062568955115,
+   "lat_p99_ms": 3.6917373142205165,
+   "n_batches": 2000,
+   "qps": 362.70867802531956
+  },
+  {
+   "batch": 1,
+   "target": 0.95,
+   "arm": "fp16",
+   "beam_width": 64,
+   "recall_tie": 0.9702500000000001,
+   "qps_whole": 31228.372068200668,
+   "lat_mean_ms": 3.643020338844508,
+   "lat_p50_ms": 3.6532729864120483,
+   "lat_p95_ms": 4.072461149189621,
+   "lat_p99_ms": 4.940449837595222,
+   "n_batches": 2000,
+   "qps": 273.7271492492872
+  },
+  {
+   "batch": 10,
+   "target": 0.95,
+   "arm": "fp16",
+   "beam_width": 32,
+   "recall_tie": 0.9557499999999999,
+   "qps_whole": 57604.99792546661,
+   "lat_mean_ms": 2.8412294283043593,
+   "lat_p50_ms": 2.741956035606563,
+   "lat_p95_ms": 3.7827766733244044,
+   "lat_p99_ms": 4.497547913342714,
+   "n_batches": 40,
+   "qps": 3647.0314877925625
+  },
+  {
+   "batch": 10,
+   "target": 0.95,
+   "arm": "fp16",
+   "beam_width": 48,
+   "recall_tie": 0.96325,
+   "qps_whole": 41289.68318218502,
+   "lat_mean_ms": 4.966894700191915,
+   "lat_p50_ms": 4.929361515678465,
+   "lat_p95_ms": 6.83281630044803,
+   "lat_p99_ms": 7.411602260544896,
+   "n_batches": 40,
+   "qps": 2028.6602977269408
+  },
+  {
+   "batch": 10,
+   "target": 0.95,
+   "arm": "fp16",
+   "beam_width": 64,
+   "recall_tie": 0.9702500000000001,
+   "qps_whole": 31228.372068200668,
+   "lat_mean_ms": 7.230185752268881,
+   "lat_p50_ms": 6.977806449867785,
+   "lat_p95_ms": 9.71561325713992,
+   "lat_p99_ms": 10.841554151847959,
+   "n_batches": 40,
+   "qps": 1433.1151303558268
+  },
+  {
+   "batch": 1,
+   "target": 0.95,
+   "arm": "rabitq-4",
+   "beam_width": 32,
+   "recall_tie": 0.9534999999999999,
+   "qps_whole": 61709.0431088721,
+   "lat_mean_ms": 1.712026395718567,
+   "lat_p50_ms": 1.698465901426971,
+   "lat_p95_ms": 1.9993112771771846,
+   "lat_p99_ms": 2.3915867158211763,
+   "n_batches": 2000,
+   "qps": 588.7666035331338
+  },
+  {
+   "batch": 1,
+   "target": 0.95,
+   "arm": "rabitq-4",
+   "beam_width": 48,
+   "recall_tie": 0.9634999999999999,
+   "qps_whole": 44506.951152705136,
+   "lat_mean_ms": 2.3708326143678278,
+   "lat_p50_ms": 2.3642703890800476,
+   "lat_p95_ms": 2.684023918118328,
+   "lat_p99_ms": 3.4024356375448397,
+   "n_batches": 2000,
+   "qps": 422.96346670784396
+  },
+  {
+   "batch": 1,
+   "target": 0.95,
+   "arm": "rabitq-4",
+   "beam_width": 64,
+   "recall_tie": 0.96875,
+   "qps_whole": 28191.15828948861,
+   "lat_mean_ms": 3.8998992909910157,
+   "lat_p50_ms": 3.9160900050774217,
+   "lat_p95_ms": 4.358507052529603,
+   "lat_p99_ms": 5.280234806705264,
+   "n_batches": 2000,
+   "qps": 255.35674581111417
+  },
+  {
+   "batch": 10,
+   "target": 0.95,
+   "arm": "rabitq-4",
+   "beam_width": 32,
+   "recall_tie": 0.9534999999999999,
+   "qps_whole": 61709.0431088721,
+   "lat_mean_ms": 2.125581761356443,
+   "lat_p50_ms": 2.0347099052742124,
+   "lat_p95_ms": 2.7645586756989355,
+   "lat_p99_ms": 2.98505601240322,
+   "n_batches": 40,
+   "qps": 4914.7055185010895
+  },
+  {
+   "batch": 10,
+   "target": 0.95,
+   "arm": "rabitq-4",
+   "beam_width": 48,
+   "recall_tie": 0.9634999999999999,
+   "qps_whole": 44506.951152705136,
+   "lat_mean_ms": 2.905542991356924,
+   "lat_p50_ms": 2.735877060331404,
+   "lat_p95_ms": 3.7017566617578255,
+   "lat_p99_ms": 4.3921688525006175,
+   "n_batches": 40,
+   "qps": 3655.1350003967914
+  },
+  {
+   "batch": 10,
+   "target": 0.95,
+   "arm": "rabitq-4",
+   "beam_width": 64,
+   "recall_tie": 0.96875,
+   "qps_whole": 28191.15828948861,
+   "lat_mean_ms": 4.827454697806388,
+   "lat_p50_ms": 4.624773049727082,
+   "lat_p95_ms": 6.203247664961962,
+   "lat_p99_ms": 7.000425381120294,
+   "n_batches": 40,
+   "qps": 2162.2682653779348
+  }
+ ],
+ "note": "vectors fp16 (Jasper's only format); rabitq arms rerank the final beam exactly"
+}

@@ -1,0 +1,312 @@
+{
+ "corpus": "msmarco-oai3072",
+ "method": "cagra",
+ "batches": [
+  1,
+  10
+ ],
+ "targets": [
+  0.95,
+  0.99
+ ],
+ "lat_nq": 500,
+ "reps": 5,
+ "protocol": "Latency floor at batch 1 / 10 (PVLDB rev10 E1, meta-review item 1): host time vs GPU time per method at the\nTable-4 (tab:lowb) settings, MS MARCO-OpenAI / DBPedia-OpenAI. torch processes; one method per call:\n\n  swann    SWANN (4-bit SynQ MMA + fp16 rerank, G_phi, P = 4096 nearest seeds, shared bound, claims) on the\n           duplicate-safe engine /root/SWANN-dedup (clean_lib.Searcher.run, as claim4.py mode swann); settings =\n           fastest row per (batch, target) of results_clean/lowb_swann_<c>.json\n  cagra    cuVS CAGRA fp16 on its own graph G_cagra64 through the C++ API (scripts_clean/csrc/cagra_lat.cu,\n           libcuvs 26.10): one raft::device_resources on a dedicated stream, pooled workspace (1 GiB,\n           pre-grown), preallocated outputs, no sync inside the call. Variants: \"cpp\" (plain calls) and\n           \"cpp_graph\" (the call captured once into a CUDA graph and replayed; the query is copied into the\n           graph's static input buffer before the timer). Settings = fastest row per (batch, target) of\n           lowb_cagra16_<c>.json (single_cta / multi_cta, itopk, width, team).\n  jasper   Jasper (own Vamana graph built with L2, R = 64, alpha 1.2; arms fp16 / rabitq-4), settings from\n           lowb_jasperl2_<c>.json (Table-4 Jasper rows); Jasper's Python API (allocates outputs per call)\n  rabitq   cuVS IVF-RaBitQ (C++ API via /root/SWANN/bench/cuvs_rabitq.py: own raft handle, outputs allocated\n           per call, stream sync inside the call), settings from lowb_rabitq_<c>.json\nThe Python-API CAGRA variants (default per-call resources = Table 4, reused resources + preallocated outputs,\npersistent kernel) are measured by latfloor_cagra_py.py in the cuVS env.\nPasses per setting: scripts_clean/latlib.py (host best-of-5 = Table-4 protocol, host first-shot, CUDA events,\npre-queued GPU busy time, 256 MB L2 flush single shot, torch.profiler kernel sums). Recall@10 (tie-aware, cached\nfp64 k-th) of the timed queries is recorded for every variant.\nusage: python3 latfloor.py --method swann --data DIR --out results_clean/latfloor/swann_<c>.json\n",
+ "passes": "Shared timing passes for the latency-floor study (PVLDB rev10 E1), torch processes (SWANN, CAGRA C++ API,\nJasper, cuVS IVF-RaBitQ). One `measure(call, batches, ...)` per setting; every pass is per batch (query or\n10-query batch), queries already resident on the device, results left on the device.\n\n  host        host perf_counter around call + stream synchronize; per batch best of R after a warm-up = the\n              Table-4 (lowb) protocol (\"host_best\"); also the first of the R repeats (\"host_first\", no\n              same-query re-run in between, i.e. the previous query's data is what sits in L2)\n  event       CUDA events recorded on the current stream immediately before / after the call (\"ev_best\",\n              \"ev_first\"): GPU-side span between the two points, *including* GPU idle time while the host is\n              still launching (launch-bound gaps)\n  prequeued   a torch.cuda._sleep spin kernel (longer than the call's host time) is enqueued first, then the\n              start event, the call, the end event: every launch the call makes before it blocks is queued\n              while the GPU is still spinning, so the event span is the device execution time with host\n              launch gaps removed (\"busy\"). If the call blocks the host internally (a stream/device sync or a\n              D2H read inside), the host call time exceeds the spin (\"blocked\" = fraction of calls) and the\n              span then includes whatever the host launches after the internal sync.\n  flushed     before each batch a 256 MB device buffer is overwritten (evicts the 128 MB L2), synchronize,\n              then ONE timed call (host + event) -- cold-L2 single shot\n  profiler    torch.profiler (CUPTI activity tracing; needs no performance counters) over the first\n              `prof_n` batches: summed device time of kernels, of memcpy and of memset per batch, and their\n              counts (\"kern_us\", \"n_kernels\", ...)\nReported per pass: p50 / p95 / mean in ms (profiler: per-batch mean in us).\n",
+ "api": "cuVS C++ (libcuvs 26.10) via scripts_clean/csrc/cagra_lat.cu",
+ "graph": "G_cagra64.npy",
+ "fp16": true,
+ "stream": "dedicated non-default stream (all passes, events and the spin kernel on it)",
+ "workspace": "raft pool workspace resource, 1 GiB limit, grown by the warm-up calls",
+ "outputs": "preallocated once per setting (uint32 ids, fp32 distances)",
+ "rows": [
+  {
+   "batch": 1,
+   "target": 0.95,
+   "algo": "single_cta",
+   "itopk": 16,
+   "width": 4,
+   "team": 0,
+   "maxit": 0,
+   "table4_p50_ms": 1.3573580654338002,
+   "table4_recall": 0.9524785100286531,
+   "variant": "cpp",
+   "recall_timed": 0.9518,
+   "host_best": {
+    "p50": 0.25926600210368633,
+    "p95": 0.27590933023020625,
+    "mean": 0.25701655354350805,
+    "n": 500
+   },
+   "host_first": {
+    "p50": 0.2941885031759739,
+    "p95": 0.3108600154519081,
+    "mean": 0.29153973376378417,
+    "n": 500
+   },
+   "ev_best": {
+    "p50": 0.2545279860496521,
+    "p95": 0.2710080146789551,
+    "mean": 0.2521553280949593,
+    "n": 500
+   },
+   "ev_first": {
+    "p50": 0.2900159955024719,
+    "p95": 0.306440007686615,
+    "mean": 0.2868088956773281,
+    "n": 500
+   },
+   "prequeued_best": {
+    "p50": 0.2539519965648651,
+    "p95": 0.27033600211143494,
+    "mean": 0.2521143680214882,
+    "n": 500
+   },
+   "prequeued_first": {
+    "p50": 0.2887679934501648,
+    "p95": 0.3051519989967346,
+    "mean": 0.28641267293691636,
+    "n": 500
+   },
+   "prequeued_blocked_frac": 0.0,
+   "prequeued_spin_ms": 3.0,
+   "flushed_host": {
+    "p50": 0.32346590887755156,
+    "p95": 0.3421038971282542,
+    "mean": 0.32044011913239956,
+    "n": 500
+   },
+   "flushed_ev": {
+    "p50": 0.31519998610019684,
+    "p95": 0.3337327867746353,
+    "mean": 0.31223942393064497,
+    "n": 500
+   },
+   "profiler": {
+    "kern_us": 284.76787,
+    "n_kernels": 2.0,
+    "memcpy_us": 0.0,
+    "n_memcpy": 0.0,
+    "memset_us": 0.0,
+    "n_memset": 0.0,
+    "batches": 100
+   }
+  },
+  {
+   "batch": 1,
+   "target": 0.99,
+   "algo": "multi_cta",
+   "itopk": 256,
+   "width": 8,
+   "team": 16,
+   "maxit": 0,
+   "table4_p50_ms": 1.5455950051546097,
+   "table4_recall": 0.9936962750716333,
+   "variant": "cpp",
+   "recall_timed": 0.9952,
+   "host_best": {
+    "p50": 0.5752269644290209,
+    "p95": 0.5870145629160106,
+    "mean": 0.5752004696987569,
+    "n": 500
+   },
+   "host_first": {
+    "p50": 0.6456004921346903,
+    "p95": 0.6582755362614989,
+    "mean": 0.6452931640669703,
+    "n": 500
+   },
+   "ev_best": {
+    "p50": 0.572079986333847,
+    "p95": 0.5845568031072617,
+    "mean": 0.5856305919885635,
+    "n": 500
+   },
+   "ev_first": {
+    "p50": 0.6423840224742889,
+    "p95": 0.658574378490448,
+    "mean": 0.7111703673601151,
+    "n": 500
+   },
+   "prequeued_best": {
+    "p50": 0.49884799122810364,
+    "p95": 0.5125168263912201,
+    "mean": 0.5047297913432122,
+    "n": 500
+   },
+   "prequeued_first": {
+    "p50": 0.5659520030021667,
+    "p95": 0.5808047890663146,
+    "mean": 0.6124668793678284,
+    "n": 500
+   },
+   "prequeued_blocked_frac": 1.0,
+   "prequeued_spin_ms": 3.0,
+   "flushed_host": {
+    "p50": 0.6710279267281294,
+    "p95": 0.6860699504613876,
+    "mean": 0.6726526003330946,
+    "n": 500
+   },
+   "flushed_ev": {
+    "p50": 0.6619200110435486,
+    "p95": 0.6766639739274979,
+    "mean": 0.6632432650327682,
+    "n": 500
+   },
+   "profiler": {
+    "kern_us": 486.85722999999956,
+    "n_kernels": 3.99,
+    "memcpy_us": 0.0,
+    "n_memcpy": 0.0,
+    "memset_us": 0.0,
+    "n_memset": 0.0,
+    "batches": 100
+   }
+  },
+  {
+   "batch": 10,
+   "target": 0.95,
+   "algo": "single_cta",
+   "itopk": 16,
+   "width": 4,
+   "team": 0,
+   "maxit": 0,
+   "table4_p50_ms": 1.3725756434723735,
+   "table4_recall": 0.9524785100286531,
+   "variant": "cpp",
+   "recall_timed": 0.9518,
+   "host_best": {
+    "p50": 0.2765624085441232,
+    "p95": 0.28156694024801254,
+    "mean": 0.27614529710263014,
+    "n": 50
+   },
+   "host_first": {
+    "p50": 0.30933553352952003,
+    "p95": 0.3146168543025851,
+    "mean": 0.3090276988223195,
+    "n": 50
+   },
+   "ev_best": {
+    "p50": 0.27292799949645996,
+    "p95": 0.27810400575399397,
+    "mean": 0.2722879999876022,
+    "n": 50
+   },
+   "ev_first": {
+    "p50": 0.305759996175766,
+    "p95": 0.3116768106818199,
+    "mean": 0.3063679987192154,
+    "n": 50
+   },
+   "prequeued_best": {
+    "p50": 0.27033600211143494,
+    "p95": 0.2764799892902374,
+    "mean": 0.27045759439468386,
+    "n": 50
+   },
+   "prequeued_first": {
+    "p50": 0.3031040132045746,
+    "p95": 0.30832319259643554,
+    "mean": 0.3035948842763901,
+    "n": 50
+   },
+   "prequeued_blocked_frac": 0.0,
+   "prequeued_spin_ms": 3.0,
+   "flushed_host": {
+    "p50": 0.33811794128268957,
+    "p95": 0.3440160653553903,
+    "mean": 0.3377844952046871,
+    "n": 50
+   },
+   "flushed_ev": {
+    "p50": 0.329568013548851,
+    "p95": 0.3357295975089073,
+    "mean": 0.3295187222957611,
+    "n": 50
+   },
+   "profiler": {
+    "kern_us": 294.9607600000003,
+    "n_kernels": 1.98,
+    "memcpy_us": 0.0,
+    "n_memcpy": 0.0,
+    "memset_us": 0.0,
+    "n_memset": 0.0,
+    "batches": 50
+   }
+  },
+  {
+   "batch": 10,
+   "target": 0.99,
+   "algo": "multi_cta",
+   "itopk": 64,
+   "width": 8,
+   "team": 16,
+   "maxit": 0,
+   "table4_p50_ms": 1.702581881545484,
+   "table4_recall": 0.9937392550143266,
+   "variant": "cpp",
+   "recall_timed": 0.9956,
+   "host_best": {
+    "p50": 0.7250870112329721,
+    "p95": 0.7641943288035691,
+    "mean": 0.7258714502677321,
+    "n": 50
+   },
+   "host_first": {
+    "p50": 0.7332090754061937,
+    "p95": 0.7769466377794743,
+    "mean": 0.7348776515573263,
+    "n": 50
+   },
+   "ev_best": {
+    "p50": 0.7217120230197906,
+    "p95": 0.7541584074497223,
+    "mean": 0.7224825644493102,
+    "n": 50
+   },
+   "ev_first": {
+    "p50": 0.7274239957332611,
+    "p95": 0.7753375977277756,
+    "mean": 0.7335897612571717,
+    "n": 50
+   },
+   "prequeued_best": {
+    "p50": 0.6471839845180511,
+    "p95": 0.6849903941154479,
+    "mean": 0.6485958409309387,
+    "n": 50
+   },
+   "prequeued_first": {
+    "p50": 0.6553599834442139,
+    "p95": 0.6896271854639053,
+    "mean": 0.6552480018138885,
+    "n": 50
+   },
+   "prequeued_blocked_frac": 1.0,
+   "prequeued_spin_ms": 3.0,
+   "flushed_host": {
+    "p50": 0.7920009084045887,
+    "p95": 0.8362322463653982,
+    "mean": 0.796058620326221,
+    "n": 50
+   },
+   "flushed_ev": {
+    "p50": 0.7827360033988953,
+    "p95": 0.8255407929420471,
+    "mean": 0.7862944030761718,
+    "n": 50
+   },
+   "profiler": {
+    "kern_us": 575.4273599999995,
+    "n_kernels": 3.98,
+    "memcpy_us": 0.0,
+    "n_memcpy": 0.0,
+    "memset_us": 0.0,
+    "n_memset": 0.0,
+    "batches": 50
+   }
+  }
+ ]
+}

@@ -1,0 +1,403 @@
+{
+ "corpus": "msmarco-oai3072",
+ "targets": [
+  0.95,
+  0.99
+ ],
+ "rows": [
+  {
+   "row": "CAGRA (fp16)",
+   "files": [
+    "results/frontier/cuvs16_msmarco-oai3072_G_cagra64_cpp.json"
+   ],
+   "n_settings": 80,
+   "0.95": {
+    "qps": 198687.81131439374,
+    "recall_tie": 0.9524785100286531,
+    "setting": {
+     "algo": "single_cta",
+     "itopk": 16,
+     "width": 4
+    },
+    "file": "results/frontier/cuvs16_msmarco-oai3072_G_cagra64_cpp.json"
+   },
+   "0.99": {
+    "qps": 27502.279519371303,
+    "recall_tie": 0.9912177650429799,
+    "setting": {
+     "algo": "single_cta",
+     "itopk": 192,
+     "width": 2
+    },
+    "file": "results/frontier/cuvs16_msmarco-oai3072_G_cagra64_cpp.json"
+   }
+  },
+  {
+   "row": "Random-seed walk",
+   "files": [
+    "results/table2/attrib7u/msmarco-oai3072_r2_rand_cagraG_fp16_tc_L10B4096.json",
+    "results/table2/attrib7u/msmarco-oai3072_r2_rand_cagraG_fp16_tc_L12B4096.json",
+    "results/table2/attrib7u/msmarco-oai3072_r2_rand_cagraG_fp16_tc_L16B4096.json",
+    "results/table2/attrib7u/msmarco-oai3072_r2_rand_cagraG_fp16_tc_L24B4096.json",
+    "results/table2/attrib7u/msmarco-oai3072_r2_rand_cagraG_fp16_tc_L32B4096.json",
+    "results/table2/attrib7u/msmarco-oai3072_r2_rand_cagraG_fp16_tc_L48B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r2_rand_cagraG_fp16_L128B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r2_rand_cagraG_fp16_L192B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r2_rand_cagraG_fp16_L256B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r2_rand_cagraG_fp16_L384B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r2_rand_cagraG_fp16_L512B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r2_rand_cagraG_fp16_L64B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r2_rand_cagraG_fp16_L96B4096.json"
+   ],
+   "n_settings": 156,
+   "0.95": {
+    "qps": 94534.34663318515,
+    "recall_tie": 0.9503008595988539,
+    "setting": {
+     "prec": "fp16",
+     "seeds": "random",
+     "V": 1,
+     "L": 24,
+     "B": 4096,
+     "eps": 0.05,
+     "depth": 0
+    },
+    "file": "results/table2/attrib7u/msmarco-oai3072_r2_rand_cagraG_fp16_tc_L24B4096.json",
+    "x_prev": 0.4757933866592284
+   },
+   "0.99": {
+    "qps": 32569.10031901939,
+    "recall_tie": 0.9910171919770773,
+    "setting": {
+     "prec": "fp16",
+     "seeds": "random",
+     "V": 1,
+     "L": 192,
+     "B": 4096,
+     "eps": 0.3,
+     "depth": 0
+    },
+    "file": "results/table2/attrib7/msmarco-oai3072_r2_rand_cagraG_fp16_L192B4096.json",
+    "x_prev": 1.1842327577275644
+   }
+  },
+  {
+   "row": "+ seeds from GEMM",
+   "files": [
+    "results/table2/attrib7u/msmarco-oai3072_r3_near_cagraG_fp16_tc_L10B4096.json",
+    "results/table2/attrib7u/msmarco-oai3072_r3_near_cagraG_fp16_tc_L12B4096.json",
+    "results/table2/attrib7u/msmarco-oai3072_r3_near_cagraG_fp16_tc_L16B4096.json",
+    "results/table2/attrib7u/msmarco-oai3072_r3_near_cagraG_fp16_tc_L24B4096.json",
+    "results/table2/attrib7u/msmarco-oai3072_r3_near_cagraG_fp16_tc_L32B4096.json",
+    "results/table2/attrib7u/msmarco-oai3072_r3_near_cagraG_fp16_tc_L48B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L128B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L192B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L256B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L384B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L512B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L64B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L96B4096.json"
+   ],
+   "n_settings": 156,
+   "0.95": {
+    "qps": 133350.31097359746,
+    "recall_tie": 0.9501146131805158,
+    "setting": {
+     "prec": "fp16",
+     "seeds": "nearest",
+     "V": 1,
+     "L": 16,
+     "B": 4096,
+     "eps": 0.1,
+     "depth": 0
+    },
+    "file": "results/table2/attrib7u/msmarco-oai3072_r3_near_cagraG_fp16_tc_L16B4096.json",
+    "x_prev": 1.4106017095672867
+   },
+   "0.99": {
+    "qps": 34152.263309679205,
+    "recall_tie": 0.9905444126074499,
+    "setting": {
+     "prec": "fp16",
+     "seeds": "nearest",
+     "V": 1,
+     "L": 192,
+     "B": 4096,
+     "eps": 0.3,
+     "depth": 0
+    },
+    "file": "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L192B4096.json",
+    "x_prev": 1.0486093559586382
+   }
+  },
+  {
+   "row": "+ branches, claims, bound",
+   "files": [
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L10.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L12.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L128B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L16.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L192B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L24.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L256B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L32.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L384B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L48.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L512B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L64.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L64B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L96B4096.json",
+    "results/table2/attrib7u/msmarco-oai3072_r3_near_cagraG_fp16_tc_L10B4096.json",
+    "results/table2/attrib7u/msmarco-oai3072_r3_near_cagraG_fp16_tc_L12B4096.json",
+    "results/table2/attrib7u/msmarco-oai3072_r3_near_cagraG_fp16_tc_L16B4096.json",
+    "results/table2/attrib7u/msmarco-oai3072_r3_near_cagraG_fp16_tc_L24B4096.json",
+    "results/table2/attrib7u/msmarco-oai3072_r3_near_cagraG_fp16_tc_L32B4096.json",
+    "results/table2/attrib7u/msmarco-oai3072_r3_near_cagraG_fp16_tc_L48B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L128B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L192B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L256B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L384B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L512B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L64B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L96B4096.json"
+   ],
+   "n_settings": 996,
+   "0.95": {
+    "qps": 292153.7465409468,
+    "recall_tie": 0.9515902578796562,
+    "setting": {
+     "prec": "fp16",
+     "seeds": "nearest",
+     "V": 2,
+     "L": 10,
+     "B": 64,
+     "eps": 0.03,
+     "depth": 0
+    },
+    "file": "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L10.json",
+    "x_prev": 2.1908741300107764
+   },
+   "0.99": {
+    "qps": 58559.55742278978,
+    "recall_tie": 0.9901719197707736,
+    "setting": {
+     "prec": "fp16",
+     "seeds": "nearest",
+     "V": 12,
+     "L": 64,
+     "B": 64,
+     "eps": 0.1,
+     "depth": 0
+    },
+    "file": "results/table2/attrib7/msmarco-oai3072_r34_cagraG_fp16_L64.json",
+    "x_prev": 1.7146611014267163
+   }
+  },
+  {
+   "row": "+ our graph",
+   "files": [
+    "results/table2/attrib7/msmarco-oai3072_r5_phiG_fp16_L10.json",
+    "results/table2/attrib7/msmarco-oai3072_r5_phiG_fp16_L12.json",
+    "results/table2/attrib7/msmarco-oai3072_r5_phiG_fp16_L128B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r5_phiG_fp16_L16.json",
+    "results/table2/attrib7/msmarco-oai3072_r5_phiG_fp16_L192B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r5_phiG_fp16_L24.json",
+    "results/table2/attrib7/msmarco-oai3072_r5_phiG_fp16_L256B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r5_phiG_fp16_L32.json",
+    "results/table2/attrib7/msmarco-oai3072_r5_phiG_fp16_L384B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r5_phiG_fp16_L48.json",
+    "results/table2/attrib7/msmarco-oai3072_r5_phiG_fp16_L512B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r5_phiG_fp16_L64.json",
+    "results/table2/attrib7/msmarco-oai3072_r5_phiG_fp16_L64B4096.json",
+    "results/table2/attrib7/msmarco-oai3072_r5_phiG_fp16_L96B4096.json"
+   ],
+   "n_settings": 1008,
+   "0.95": {
+    "qps": 381732.86434128275,
+    "recall_tie": 0.977163323782235,
+    "setting": {
+     "prec": "fp16",
+     "seeds": "nearest",
+     "V": 1,
+     "L": 10,
+     "B": 64,
+     "eps": 0,
+     "depth": 0
+    },
+    "file": "results/table2/attrib7/msmarco-oai3072_r5_phiG_fp16_L10.json",
+    "x_prev": 1.3066163582050143
+   },
+   "0.99": {
+    "qps": 274416.1053686195,
+    "recall_tie": 0.9902292263610315,
+    "setting": {
+     "prec": "fp16",
+     "seeds": "nearest",
+     "V": 1,
+     "L": 24,
+     "B": 64,
+     "eps": 0.05,
+     "depth": 0
+    },
+    "file": "results/table2/attrib7/msmarco-oai3072_r5_phiG_fp16_L24.json",
+    "x_prev": 4.68610278912088
+   }
+  },
+  {
+   "row": "+ 4-bit codes, float unpack",
+   "files": [
+    "results/table2/attrib7/msmarco-oai3072_r6_phiG_4bit_tc0_L10.json",
+    "results/table2/attrib7/msmarco-oai3072_r6_phiG_4bit_tc0_L12.json",
+    "results/table2/attrib7/msmarco-oai3072_r6_phiG_4bit_tc0_L16.json",
+    "results/table2/attrib7/msmarco-oai3072_r6_phiG_4bit_tc0_L24.json",
+    "results/table2/attrib7/msmarco-oai3072_r6_phiG_4bit_tc0_L32.json",
+    "results/table2/attrib7/msmarco-oai3072_r6_phiG_4bit_tc0_L48.json",
+    "results/table2/attrib7/msmarco-oai3072_r6_phiG_4bit_tc0_L64.json"
+   ],
+   "n_settings": 2772,
+   "0.95": {
+    "qps": 807592.4664486983,
+    "recall_tie": 0.955974212034384,
+    "setting": {
+     "prec": "4bit",
+     "seeds": "nearest",
+     "V": 1,
+     "L": 10,
+     "B": 64,
+     "eps": 0,
+     "depth": 64
+    },
+    "file": "results/table2/attrib7/msmarco-oai3072_r6_phiG_4bit_tc0_L10.json",
+    "x_prev": 2.115595857438887
+   },
+   "0.99": {
+    "qps": 584487.3505212875,
+    "recall_tie": 0.9908882521489972,
+    "setting": {
+     "prec": "4bit",
+     "seeds": "nearest",
+     "V": 2,
+     "L": 12,
+     "B": 64,
+     "eps": 0.075,
+     "depth": 64
+    },
+    "file": "results/table2/attrib7/msmarco-oai3072_r6_phiG_4bit_tc0_L12.json",
+    "x_prev": 2.1299309300237805
+   }
+  },
+  {
+   "row": "+ SynQ with dp4a",
+   "files": [
+    "results/table2/attrib7/msmarco-oai3072_r7_phiG_4bit_tc3_L10.json",
+    "results/table2/attrib7/msmarco-oai3072_r7_phiG_4bit_tc3_L12.json",
+    "results/table2/attrib7/msmarco-oai3072_r7_phiG_4bit_tc3_L16.json",
+    "results/table2/attrib7/msmarco-oai3072_r7_phiG_4bit_tc3_L24.json",
+    "results/table2/attrib7/msmarco-oai3072_r7_phiG_4bit_tc3_L32.json",
+    "results/table2/attrib7/msmarco-oai3072_r7_phiG_4bit_tc3_L48.json",
+    "results/table2/attrib7/msmarco-oai3072_r7_phiG_4bit_tc3_L64.json"
+   ],
+   "n_settings": 2772,
+   "0.95": {
+    "qps": 1031305.1322598847,
+    "recall_tie": 0.9559312320916905,
+    "setting": {
+     "prec": "4bit",
+     "seeds": "nearest",
+     "V": 1,
+     "L": 10,
+     "B": 64,
+     "eps": 0,
+     "depth": 32
+    },
+    "file": "results/table2/attrib7/msmarco-oai3072_r7_phiG_4bit_tc3_L10.json",
+    "x_prev": 1.27701182849679
+   },
+   "0.99": {
+    "qps": 768821.1967231802,
+    "recall_tie": 0.9904011461318052,
+    "setting": {
+     "prec": "4bit",
+     "seeds": "nearest",
+     "V": 1,
+     "L": 24,
+     "B": 64,
+     "eps": 0.05,
+     "depth": 64
+    },
+    "file": "results/table2/attrib7/msmarco-oai3072_r7_phiG_4bit_tc3_L24.json",
+    "x_prev": 1.3153769641678141
+   }
+  },
+  {
+   "row": "+ SynQ with MMAs (SWANN)",
+   "files": [
+    "results/frontier/frontD_msmarco-oai3072_L10.json",
+    "results/frontier/frontD_msmarco-oai3072_L12.json",
+    "results/frontier/frontD_msmarco-oai3072_L128.json",
+    "results/frontier/frontD_msmarco-oai3072_L16.json",
+    "results/frontier/frontD_msmarco-oai3072_L24.json",
+    "results/frontier/frontD_msmarco-oai3072_L32.json",
+    "results/frontier/frontD_msmarco-oai3072_L48.json",
+    "results/frontier/frontD_msmarco-oai3072_L64.json",
+    "results/frontier/frontD_msmarco-oai3072_L96.json"
+   ],
+   "n_settings": 3564,
+   "0.95": {
+    "qps": 1013981.7628645068,
+    "recall_tie": 0.9559312320916905,
+    "setting": {
+     "prec": "4bit",
+     "V": 1,
+     "L": 10,
+     "B": 64,
+     "eps": 0,
+     "depth": 64
+    },
+    "file": "results/frontier/frontD_msmarco-oai3072_L10.json",
+    "x_prev": 0.9832024792144518
+   },
+   "0.99": {
+    "qps": 759518.8990280681,
+    "recall_tie": 0.9904011461318052,
+    "setting": {
+     "prec": "4bit",
+     "V": 1,
+     "L": 24,
+     "B": 64,
+     "eps": 0.05,
+     "depth": 32
+    },
+    "file": "results/frontier/frontD_msmarco-oai3072_L24.json",
+    "x_prev": 0.9879005707246888
+   }
+  },
+  {
+   "row": "CAGRA (fp16), our graph",
+   "files": [
+    "results/frontier/cuvs16_msmarco-oai3072_G_phi_cpp.json"
+   ],
+   "n_settings": 80,
+   "0.95": {
+    "qps": 258127.12121624502,
+    "recall_tie": 0.9808309455587394,
+    "setting": {
+     "algo": "single_cta",
+     "itopk": 16,
+     "width": 1
+    },
+    "file": "results/frontier/cuvs16_msmarco-oai3072_G_phi_cpp.json"
+   },
+   "0.99": {
+    "qps": 146060.50765283793,
+    "recall_tie": 0.9912177650429799,
+    "setting": {
+     "algo": "single_cta",
+     "itopk": 16,
+     "width": 8
+    },
+    "file": "results/frontier/cuvs16_msmarco-oai3072_G_phi_cpp.json"
+   }
+  }
+ ]
+}

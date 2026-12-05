@@ -1,0 +1,321 @@
+{
+ "protocol": "Claims at evaluation vs claims at expansion (Section \"Coordination\", appendix table \"claim\nmodes\"): whole-set throughput per mode at recall 0.95 / 0.99 / 0.995, claim-table lookups and\nevaluations at matched settings, and the batch-1 / batch-10 p50 per mode. Summarises (no GPU):\n\n  --front   whole-set sweeps, one per mode: bench/swann_sweep.py --claim evaluation|expansion\n            (4-bit SynQ, G_swann.npy, L 10..64, V 1..128, eps grid, depth 32/64/128); rows carry\n            probes_per_q (claim-table lookups), dist_per_q, exp_per_q, refused_per_q\n  --lowb    small-batch runs, one per mode: bench/swann_lowbatch.py --claim ... --batches 1 10\nV = 1 is one branch per query, the same code in both modes: its rows count for both.\nAlso reads the combined files of the released measurements (results/claim_modes/<c>_front.json,\n<c>_lowb.json: mode \"swann\" = evaluation, \"claimexp\" = expansion).\n\nusage: python bench/claim_modes.py --front results/cm_<c>_eval.json results/cm_<c>_exp.json \\\n           --lowb results/cmlb_<c>_eval.json results/cmlb_<c>_exp.json --out results/claim_modes_<c>.json\n",
+ "front": [
+  "results/claim_modes/dbpedia-oai3072_front.json"
+ ],
+ "lowb": [
+  "results/claim_modes/dbpedia-oai3072_lowb.json"
+ ],
+ "whole_set": {
+  "evaluation": {
+   "0.95": {
+    "all_V": {
+     "qps": 445413.4685450917,
+     "setting": {
+      "L": 10,
+      "V": 2,
+      "eps": 0.01,
+      "depth": 32
+     },
+     "recall_tie": 0.96325,
+     "dist_per_q": 859.5725,
+     "exp_per_q": 17.8025,
+     "probes_per_q": 1141.3225,
+     "refused_per_q": 281.75
+    },
+    "V_gt_1": {
+     "qps": 445413.4685450917,
+     "setting": {
+      "L": 10,
+      "V": 2,
+      "eps": 0.01,
+      "depth": 32
+     },
+     "recall_tie": 0.96325,
+     "dist_per_q": 859.5725,
+     "exp_per_q": 17.8025,
+     "probes_per_q": 1141.3225,
+     "refused_per_q": 281.75
+    }
+   },
+   "0.99": {
+    "all_V": {
+     "qps": 327923.9314523056,
+     "setting": {
+      "L": 24,
+      "V": 2,
+      "eps": 0.05,
+      "depth": 32
+     },
+     "recall_tie": 0.99,
+     "dist_per_q": 1375.135,
+     "exp_per_q": 30.89,
+     "probes_per_q": 1978.915,
+     "refused_per_q": 603.78
+    },
+    "V_gt_1": {
+     "qps": 327923.9314523056,
+     "setting": {
+      "L": 24,
+      "V": 2,
+      "eps": 0.05,
+      "depth": 32
+     },
+     "recall_tie": 0.99,
+     "dist_per_q": 1375.135,
+     "exp_per_q": 30.89,
+     "probes_per_q": 1978.915,
+     "refused_per_q": 603.78
+    }
+   },
+   "0.995": {
+    "all_V": {
+     "qps": 287277.8773113462,
+     "setting": {
+      "L": 16,
+      "V": 3,
+      "eps": 0.1,
+      "depth": 32
+     },
+     "recall_tie": 0.995,
+     "dist_per_q": 1797.7075,
+     "exp_per_q": 41.0975,
+     "probes_per_q": 2633.175,
+     "refused_per_q": 835.4675
+    },
+    "V_gt_1": {
+     "qps": 287277.8773113462,
+     "setting": {
+      "L": 16,
+      "V": 3,
+      "eps": 0.1,
+      "depth": 32
+     },
+     "recall_tie": 0.995,
+     "dist_per_q": 1797.7075,
+     "exp_per_q": 41.0975,
+     "probes_per_q": 2633.175,
+     "refused_per_q": 835.4675
+    }
+   },
+   "recall_ceiling": 0.9992500000000001
+  },
+  "expansion": {
+   "0.95": {
+    "all_V": {
+     "qps": 449448.3015146105,
+     "setting": {
+      "L": 10,
+      "V": 2,
+      "eps": 0.005,
+      "depth": 64
+     },
+     "recall_tie": 0.9510000000000001,
+     "dist_per_q": 803.2375,
+     "exp_per_q": 15.085,
+     "probes_per_q": 20.6825,
+     "refused_per_q": 5.5975
+    },
+    "V_gt_1": {
+     "qps": 449448.3015146105,
+     "setting": {
+      "L": 10,
+      "V": 2,
+      "eps": 0.005,
+      "depth": 64
+     },
+     "recall_tie": 0.9510000000000001,
+     "dist_per_q": 803.2375,
+     "exp_per_q": 15.085,
+     "probes_per_q": 20.6825,
+     "refused_per_q": 5.5975
+    }
+   },
+   "0.99": {
+    "all_V": {
+     "qps": 315670.2280100846,
+     "setting": {
+      "L": 16,
+      "V": 4,
+      "eps": 0.05,
+      "depth": 32
+     },
+     "recall_tie": 0.9904999999999999,
+     "dist_per_q": 1541.7825,
+     "exp_per_q": 28.2975,
+     "probes_per_q": 54.47,
+     "refused_per_q": 26.1725
+    },
+    "V_gt_1": {
+     "qps": 315670.2280100846,
+     "setting": {
+      "L": 16,
+      "V": 4,
+      "eps": 0.05,
+      "depth": 32
+     },
+     "recall_tie": 0.9904999999999999,
+     "dist_per_q": 1541.7825,
+     "exp_per_q": 28.2975,
+     "probes_per_q": 54.47,
+     "refused_per_q": 26.1725
+    }
+   },
+   "0.995": {
+    "all_V": {
+     "qps": 258179.283945274,
+     "setting": {
+      "L": 32,
+      "V": 3,
+      "eps": 0.075,
+      "depth": 32
+     },
+     "recall_tie": 0.995,
+     "dist_per_q": 1829.025,
+     "exp_per_q": 35.8275,
+     "probes_per_q": 68.4975,
+     "refused_per_q": 32.67
+    },
+    "V_gt_1": {
+     "qps": 258179.283945274,
+     "setting": {
+      "L": 32,
+      "V": 3,
+      "eps": 0.075,
+      "depth": 32
+     },
+     "recall_tie": 0.995,
+     "dist_per_q": 1829.025,
+     "exp_per_q": 35.8275,
+     "probes_per_q": 68.4975,
+     "refused_per_q": 32.67
+    }
+   },
+   "recall_ceiling": 0.9992500000000001
+  },
+  "ratio_expansion_over_evaluation": {
+   "0.95": {
+    "all_V": 1.0090586236260395,
+    "V_gt_1": 1.0090586236260395
+   },
+   "0.99": {
+    "all_V": 0.962632481905325,
+    "V_gt_1": 0.962632481905325
+   },
+   "0.995": {
+    "all_V": 0.8987092440308736,
+    "V_gt_1": 0.8987092440308736
+   }
+  },
+  "matched_settings": {
+   "n": 2520,
+   "median_probes_per_q": {
+    "evaluation": 5464.5075,
+    "expansion": 115.97375
+   },
+   "median_dist_ratio": 0.8815339524737633,
+   "median_qps_ratio": 1.08994783487547,
+   "median_recall_diff": -0.0017499999999999183
+  }
+ },
+ "low_batch": {
+  "evaluation": {
+   "b1@0.95": {
+    "p50_ms": 0.3155095037072897,
+    "p95_ms": 0.34031758550554514,
+    "setting": {
+     "L": 10,
+     "V": 2,
+     "eps": 0,
+     "depth": 32,
+     "B": 64
+    }
+   },
+   "b1@0.99": {
+    "p50_ms": 0.33708708360791206,
+    "p95_ms": 0.3507790039293468,
+    "setting": {
+     "L": 10,
+     "V": 16,
+     "eps": 0,
+     "depth": 32,
+     "B": 64
+    }
+   },
+   "b10@0.95": {
+    "p50_ms": 0.3463249886408448,
+    "p95_ms": 0.4019674728624522,
+    "setting": {
+     "L": 10,
+     "V": 2,
+     "eps": 0,
+     "depth": 32,
+     "B": 64
+    }
+   },
+   "b10@0.99": {
+    "p50_ms": 0.38738606963306665,
+    "p95_ms": 0.4290206008590758,
+    "setting": {
+     "L": 10,
+     "V": 8,
+     "eps": 0.05,
+     "depth": 32,
+     "B": 64
+    }
+   }
+  },
+  "expansion": {
+   "b1@0.95": {
+    "p50_ms": 0.2774834865704179,
+    "p95_ms": 0.3229868831112981,
+    "setting": {
+     "L": 10,
+     "V": 2,
+     "eps": -1,
+     "depth": 32,
+     "B": 64
+    }
+   },
+   "b1@0.99": {
+    "p50_ms": 0.28424349147826433,
+    "p95_ms": 0.3127099946141243,
+    "setting": {
+     "L": 12,
+     "V": 16,
+     "eps": 0.01,
+     "depth": 32,
+     "B": 64
+    }
+   },
+   "b10@0.95": {
+    "p50_ms": 0.31718192622065544,
+    "p95_ms": 0.3708166303113103,
+    "setting": {
+     "L": 10,
+     "V": 8,
+     "eps": 0,
+     "depth": 32,
+     "B": 64
+    }
+   },
+   "b10@0.99": {
+    "p50_ms": 0.3407221520319581,
+    "p95_ms": 0.37621455267071724,
+    "setting": {
+     "L": 12,
+     "V": 16,
+     "eps": 0.01,
+     "depth": 32,
+     "B": 64
+    }
+   }
+  },
+  "p50_ratio_expansion_over_evaluation": {
+   "b1@0.95": 0.8794774271771223,
+   "b1@0.99": 0.8432345981220878,
+   "b10@0.95": 0.9158505352600701,
+   "b10@0.99": 0.8795415703891759
+  }
+ }
+}

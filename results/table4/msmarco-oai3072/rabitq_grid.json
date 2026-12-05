@@ -1,0 +1,974 @@
+{
+ "corpus": "msmarco-oai3072",
+ "nq": 6980,
+ "lists": 4096,
+ "build_s": {
+  "3": 3.2778384499251842,
+  "5": 3.2629649059381336,
+  "7": 3.2252797158434987
+ },
+ "table": [
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 3,
+   "mode": 0,
+   "probes": 8,
+   "recall_tie": 0.7922349570200573
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 3,
+   "mode": 0,
+   "probes": 16,
+   "recall_tie": 0.8437249283667623
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 3,
+   "mode": 0,
+   "probes": 32,
+   "recall_tie": 0.8814469914040115
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 3,
+   "mode": 0,
+   "probes": 64,
+   "recall_tie": 0.910057306590258
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 3,
+   "mode": 0,
+   "probes": 128,
+   "recall_tie": 0.9328080229226361
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 3,
+   "mode": 0,
+   "probes": 256,
+   "recall_tie": 0.9491260744985675
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 3,
+   "mode": 0,
+   "probes": 512,
+   "recall_tie": 0.961002865329513
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 3,
+   "mode": 0,
+   "probes": 1024,
+   "recall_tie": 0.9681948424068768
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 3,
+   "mode": 0,
+   "probes": 2048,
+   "recall_tie": 0.9724498567335245
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 3,
+   "mode": 0,
+   "probes": 4096,
+   "recall_tie": 0.9733524355300861
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 3,
+   "mode": 1,
+   "probes": 8,
+   "recall_tie": 0.7922492836676217
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 3,
+   "mode": 1,
+   "probes": 16,
+   "recall_tie": 0.8437392550143267
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 3,
+   "mode": 1,
+   "probes": 32,
+   "recall_tie": 0.881461318051576
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 3,
+   "mode": 1,
+   "probes": 64,
+   "recall_tie": 0.9101002865329513
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 3,
+   "mode": 1,
+   "probes": 128,
+   "recall_tie": 0.9328223495702006
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 3,
+   "mode": 1,
+   "probes": 256,
+   "recall_tie": 0.9491547277936964
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 3,
+   "mode": 1,
+   "probes": 512,
+   "recall_tie": 0.9610315186246419
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 3,
+   "mode": 1,
+   "probes": 1024,
+   "recall_tie": 0.9682234957020058
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 3,
+   "mode": 1,
+   "probes": 2048,
+   "recall_tie": 0.9724785100286534
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 3,
+   "mode": 1,
+   "probes": 4096,
+   "recall_tie": 0.973381088825215
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 5,
+   "mode": 0,
+   "probes": 8,
+   "recall_tie": 0.8045272206303725
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 5,
+   "mode": 0,
+   "probes": 16,
+   "recall_tie": 0.8546561604584527
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 5,
+   "mode": 0,
+   "probes": 32,
+   "recall_tie": 0.8938825214899715
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 5,
+   "mode": 0,
+   "probes": 64,
+   "recall_tie": 0.9224641833810889
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 5,
+   "mode": 0,
+   "probes": 128,
+   "recall_tie": 0.9462750716332379
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 5,
+   "mode": 0,
+   "probes": 256,
+   "recall_tie": 0.9644555873925503
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 5,
+   "mode": 0,
+   "probes": 512,
+   "recall_tie": 0.977464183381089
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 5,
+   "mode": 0,
+   "probes": 1024,
+   "recall_tie": 0.985759312320917
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 5,
+   "mode": 0,
+   "probes": 2048,
+   "recall_tie": 0.9904727793696275
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 5,
+   "mode": 0,
+   "probes": 4096,
+   "recall_tie": 0.9916045845272206
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 5,
+   "mode": 1,
+   "probes": 8,
+   "recall_tie": 0.8045558739255014
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 5,
+   "mode": 1,
+   "probes": 16,
+   "recall_tie": 0.8546848137535816
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 5,
+   "mode": 1,
+   "probes": 32,
+   "recall_tie": 0.8939111747851003
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 5,
+   "mode": 1,
+   "probes": 64,
+   "recall_tie": 0.9225071633237822
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 5,
+   "mode": 1,
+   "probes": 128,
+   "recall_tie": 0.9463180515759313
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 5,
+   "mode": 1,
+   "probes": 256,
+   "recall_tie": 0.9644985673352436
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 5,
+   "mode": 1,
+   "probes": 512,
+   "recall_tie": 0.9775214899713468
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 5,
+   "mode": 1,
+   "probes": 1024,
+   "recall_tie": 0.9858166189111748
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 5,
+   "mode": 1,
+   "probes": 2048,
+   "recall_tie": 0.9905300859598853
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 5,
+   "mode": 1,
+   "probes": 4096,
+   "recall_tie": 0.9916618911174785
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 7,
+   "mode": 0,
+   "probes": 8,
+   "recall_tie": 0.8034383954154728
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 7,
+   "mode": 0,
+   "probes": 16,
+   "recall_tie": 0.8552578796561605
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 7,
+   "mode": 0,
+   "probes": 32,
+   "recall_tie": 0.8964469914040115
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 7,
+   "mode": 0,
+   "probes": 64,
+   "recall_tie": 0.9262893982808023
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 7,
+   "mode": 0,
+   "probes": 128,
+   "recall_tie": 0.9495845272206305
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 7,
+   "mode": 0,
+   "probes": 256,
+   "recall_tie": 0.9683667621776505
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 7,
+   "mode": 0,
+   "probes": 512,
+   "recall_tie": 0.9818481375358167
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 7,
+   "mode": 0,
+   "probes": 1024,
+   "recall_tie": 0.9916189111747851
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 7,
+   "mode": 0,
+   "probes": 2048,
+   "recall_tie": 0.996002865329513
+  },
+  {
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 7,
+   "mode": 0,
+   "probes": 4096,
+   "recall_tie": 0.9971776504297993
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 8,
+   "recall_tie": 0.8034383954154728
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 16,
+   "recall_tie": 0.8552578796561605
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 32,
+   "recall_tie": 0.896432664756447
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 64,
+   "recall_tie": 0.9262750716332377
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 128,
+   "recall_tie": 0.9495845272206305
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 256,
+   "recall_tie": 0.9683667621776505
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 512,
+   "recall_tie": 0.9818481375358167
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 1024,
+   "recall_tie": 0.9916189111747851
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 2048,
+   "recall_tie": 0.996002865329513
+  },
+  {
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 4096,
+   "recall_tie": 0.9971776504297993
+  }
+ ],
+ "rows": [
+  {
+   "batch": 1,
+   "target": 0.95,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 3,
+   "mode": 1,
+   "probes": 512,
+   "recall_tie": 0.9610315186246419,
+   "lat_mean_ms": 0.9032302360283211,
+   "lat_p50_ms": 0.8878966327756643,
+   "lat_p95_ms": 1.0533901513554156,
+   "lat_p99_ms": 1.1718195863068104,
+   "n_batches": 2000,
+   "qps": 1126.2572275715113
+  },
+  {
+   "batch": 1,
+   "target": 0.95,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 3,
+   "mode": 1,
+   "probes": 1024,
+   "recall_tie": 0.9682234957020058,
+   "lat_mean_ms": 1.028615701245144,
+   "lat_p50_ms": 0.9948689257726073,
+   "lat_p95_ms": 1.2427881360054016,
+   "lat_p99_ms": 1.354909036308527,
+   "n_batches": 2000,
+   "qps": 1005.15753793738
+  },
+  {
+   "batch": 1,
+   "target": 0.95,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 3,
+   "mode": 1,
+   "probes": 2048,
+   "recall_tie": 0.9724785100286534,
+   "lat_mean_ms": 1.086217507487163,
+   "lat_p50_ms": 1.03088712785393,
+   "lat_p95_ms": 1.31952230585739,
+   "lat_p99_ms": 1.4407542371191084,
+   "n_batches": 2000,
+   "qps": 970.0383029146655
+  },
+  {
+   "batch": 10,
+   "target": 0.95,
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 3,
+   "mode": 0,
+   "probes": 512,
+   "recall_tie": 0.961002865329513,
+   "lat_mean_ms": 1.5239306131142984,
+   "lat_p50_ms": 1.5214694431051612,
+   "lat_p95_ms": 1.7565335147082806,
+   "lat_p99_ms": 1.8314932379871607,
+   "n_batches": 698,
+   "qps": 6572.593386818889
+  },
+  {
+   "batch": 10,
+   "target": 0.95,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 3,
+   "mode": 1,
+   "probes": 512,
+   "recall_tie": 0.9610315186246419,
+   "lat_mean_ms": 1.919483775299651,
+   "lat_p50_ms": 1.9112685695290565,
+   "lat_p95_ms": 2.1850617951713502,
+   "lat_p99_ms": 2.246995100285858,
+   "n_batches": 698,
+   "qps": 5232.127059183543
+  },
+  {
+   "batch": 10,
+   "target": 0.95,
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 3,
+   "mode": 0,
+   "probes": 1024,
+   "recall_tie": 0.9681948424068768,
+   "lat_mean_ms": 1.9521440568121209,
+   "lat_p50_ms": 1.9393240800127387,
+   "lat_p95_ms": 2.2205405519343913,
+   "lat_p99_ms": 2.2959681740030646,
+   "n_batches": 698,
+   "qps": 5156.435741227074
+  },
+  {
+   "batch": 1,
+   "target": 0.95,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 5,
+   "mode": 1,
+   "probes": 256,
+   "recall_tie": 0.9644985673352436,
+   "lat_mean_ms": 1.3186114651616663,
+   "lat_p50_ms": 1.3143951073288918,
+   "lat_p95_ms": 1.4654295286163688,
+   "lat_p99_ms": 1.606063146609813,
+   "n_batches": 2000,
+   "qps": 760.8062403946374
+  },
+  {
+   "batch": 1,
+   "target": 0.95,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 5,
+   "mode": 1,
+   "probes": 1024,
+   "recall_tie": 0.9858166189111748,
+   "lat_mean_ms": 1.479748509125784,
+   "lat_p50_ms": 1.409244490787387,
+   "lat_p95_ms": 1.8496036063879728,
+   "lat_p99_ms": 2.088465094566345,
+   "n_batches": 2000,
+   "qps": 709.6000775857354
+  },
+  {
+   "batch": 1,
+   "target": 0.95,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 5,
+   "mode": 1,
+   "probes": 512,
+   "recall_tie": 0.9775214899713468,
+   "lat_mean_ms": 1.4313624347560108,
+   "lat_p50_ms": 1.411587931215763,
+   "lat_p95_ms": 1.6278950730338693,
+   "lat_p99_ms": 1.8385060969740152,
+   "n_batches": 2000,
+   "qps": 708.4220386743649
+  },
+  {
+   "batch": 1,
+   "target": 0.99,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 5,
+   "mode": 1,
+   "probes": 2048,
+   "recall_tie": 0.9905300859598853,
+   "lat_mean_ms": 1.566506051342003,
+   "lat_p50_ms": 1.4713158598169684,
+   "lat_p95_ms": 2.021904697176069,
+   "lat_p99_ms": 2.2233661194331944,
+   "n_batches": 2000,
+   "qps": 679.6637128103818
+  },
+  {
+   "batch": 1,
+   "target": 0.99,
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 5,
+   "mode": 0,
+   "probes": 2048,
+   "recall_tie": 0.9904727793696275,
+   "lat_mean_ms": 1.5668889484368265,
+   "lat_p50_ms": 1.497288467362523,
+   "lat_p95_ms": 1.9351158989593387,
+   "lat_p99_ms": 2.1697564073838294,
+   "n_batches": 2000,
+   "qps": 667.8739747201167
+  },
+  {
+   "batch": 1,
+   "target": 0.99,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 5,
+   "mode": 1,
+   "probes": 4096,
+   "recall_tie": 0.9916618911174785,
+   "lat_mean_ms": 1.6132344437064603,
+   "lat_p50_ms": 1.5492055099457502,
+   "lat_p95_ms": 2.1043293876573443,
+   "lat_p99_ms": 2.308483060915023,
+   "n_batches": 2000,
+   "qps": 645.4921529649206
+  },
+  {
+   "batch": 10,
+   "target": 0.95,
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 5,
+   "mode": 0,
+   "probes": 256,
+   "recall_tie": 0.9644555873925503,
+   "lat_mean_ms": 2.1154038874261656,
+   "lat_p50_ms": 2.0950186299160123,
+   "lat_p95_ms": 2.448046929202974,
+   "lat_p99_ms": 2.611009182874113,
+   "n_batches": 698,
+   "qps": 4773.227243521406
+  },
+  {
+   "batch": 10,
+   "target": 0.95,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 5,
+   "mode": 1,
+   "probes": 256,
+   "recall_tie": 0.9644985673352436,
+   "lat_mean_ms": 2.3324596158557047,
+   "lat_p50_ms": 2.3119134129956365,
+   "lat_p95_ms": 2.683943242300302,
+   "lat_p99_ms": 2.8193590603768826,
+   "n_batches": 698,
+   "qps": 4325.421507478782
+  },
+  {
+   "batch": 10,
+   "target": 0.95,
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 5,
+   "mode": 0,
+   "probes": 512,
+   "recall_tie": 0.977464183381089,
+   "lat_mean_ms": 2.3343689038543656,
+   "lat_p50_ms": 2.317290985956788,
+   "lat_p95_ms": 2.6891089393757284,
+   "lat_p99_ms": 2.8014061972498894,
+   "n_batches": 698,
+   "qps": 4315.383808335617
+  },
+  {
+   "batch": 10,
+   "target": 0.99,
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 5,
+   "mode": 0,
+   "probes": 2048,
+   "recall_tie": 0.9904727793696275,
+   "lat_mean_ms": 3.247806627268671,
+   "lat_p50_ms": 3.221236518584192,
+   "lat_p95_ms": 3.6203385679982603,
+   "lat_p99_ms": 3.932465307880193,
+   "n_batches": 698,
+   "qps": 3104.397936105366
+  },
+  {
+   "batch": 10,
+   "target": 0.99,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 5,
+   "mode": 1,
+   "probes": 2048,
+   "recall_tie": 0.9905300859598853,
+   "lat_mean_ms": 4.28908929611719,
+   "lat_p50_ms": 4.241508548147976,
+   "lat_p95_ms": 4.715455207042396,
+   "lat_p99_ms": 4.956463675480335,
+   "n_batches": 698,
+   "qps": 2357.651737933294
+  },
+  {
+   "batch": 10,
+   "target": 0.99,
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 5,
+   "mode": 0,
+   "probes": 4096,
+   "recall_tie": 0.9916045845272206,
+   "lat_mean_ms": 4.470279602397948,
+   "lat_p50_ms": 4.410447436384857,
+   "lat_p95_ms": 4.81931526446715,
+   "lat_p99_ms": 5.092613562010228,
+   "n_batches": 698,
+   "qps": 2267.343652597019
+  },
+  {
+   "batch": 1,
+   "target": 0.95,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 256,
+   "recall_tie": 0.9683667621776505,
+   "lat_mean_ms": 0.9380776805337518,
+   "lat_p50_ms": 0.9291230235248804,
+   "lat_p95_ms": 1.031967019662261,
+   "lat_p99_ms": 1.1185216926969588,
+   "n_batches": 2000,
+   "qps": 1076.283737116134
+  },
+  {
+   "batch": 1,
+   "target": 0.95,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 512,
+   "recall_tie": 0.9818481375358167,
+   "lat_mean_ms": 0.9685860668541864,
+   "lat_p50_ms": 0.9631725260987878,
+   "lat_p95_ms": 1.0599050670862198,
+   "lat_p99_ms": 1.1473301332443953,
+   "n_batches": 2000,
+   "qps": 1038.2355942505726
+  },
+  {
+   "batch": 1,
+   "target": 0.95,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 1024,
+   "recall_tie": 0.9916189111747851,
+   "lat_mean_ms": 1.0002270981203765,
+   "lat_p50_ms": 0.9776283986866474,
+   "lat_p95_ms": 1.1587548186071217,
+   "lat_p99_ms": 1.2542980699799955,
+   "n_batches": 2000,
+   "qps": 1022.8835428097289
+  },
+  {
+   "batch": 1,
+   "target": 0.99,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 1024,
+   "recall_tie": 0.9916189111747851,
+   "lat_mean_ms": 1.000185048324056,
+   "lat_p50_ms": 0.9779350366443396,
+   "lat_p95_ms": 1.1605593841522932,
+   "lat_p99_ms": 1.2597299623303115,
+   "n_batches": 2000,
+   "qps": 1022.5628109525287
+  },
+  {
+   "batch": 1,
+   "target": 0.99,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 2048,
+   "recall_tie": 0.996002865329513,
+   "lat_mean_ms": 1.0392184806987643,
+   "lat_p50_ms": 0.9843489388003945,
+   "lat_p95_ms": 1.2479295837692916,
+   "lat_p99_ms": 1.3363554584793746,
+   "n_batches": 2000,
+   "qps": 1015.8999116905425
+  },
+  {
+   "batch": 1,
+   "target": 0.99,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 4096,
+   "recall_tie": 0.9971776504297993,
+   "lat_mean_ms": 1.1851476478623226,
+   "lat_p50_ms": 1.159426406957209,
+   "lat_p95_ms": 1.3690664432942867,
+   "lat_p99_ms": 1.4792618155479431,
+   "n_batches": 2000,
+   "qps": 862.4954494734973
+  },
+  {
+   "batch": 1,
+   "target": 0.995,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 2048,
+   "recall_tie": 0.996002865329513,
+   "lat_mean_ms": 1.0405964646488428,
+   "lat_p50_ms": 0.9856560500338674,
+   "lat_p95_ms": 1.2523740762844682,
+   "lat_p99_ms": 1.3353020581416786,
+   "n_batches": 2000,
+   "qps": 1014.5526930673634
+  },
+  {
+   "batch": 1,
+   "target": 0.995,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 4096,
+   "recall_tie": 0.9971776504297993,
+   "lat_mean_ms": 1.1849416643381119,
+   "lat_p50_ms": 1.1591260554268956,
+   "lat_p95_ms": 1.3671894208528101,
+   "lat_p99_ms": 1.4817552897147834,
+   "n_batches": 2000,
+   "qps": 862.7189383916567
+  },
+  {
+   "batch": 1,
+   "target": 0.995,
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 7,
+   "mode": 0,
+   "probes": 2048,
+   "recall_tie": 0.996002865329513,
+   "lat_mean_ms": 1.5438239488285035,
+   "lat_p50_ms": 1.5162068884819746,
+   "lat_p95_ms": 1.7416563699953258,
+   "lat_p99_ms": 1.8997439346276224,
+   "n_batches": 2000,
+   "qps": 659.5405993711053
+  },
+  {
+   "batch": 10,
+   "target": 0.95,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 256,
+   "recall_tie": 0.9683667621776505,
+   "lat_mean_ms": 1.4070900321209585,
+   "lat_p50_ms": 1.4049679739400744,
+   "lat_p95_ms": 1.6079811612144113,
+   "lat_p99_ms": 1.6883240058086812,
+   "n_batches": 698,
+   "qps": 7117.5999634754135
+  },
+  {
+   "batch": 10,
+   "target": 0.95,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 512,
+   "recall_tie": 0.9818481375358167,
+   "lat_mean_ms": 1.699601538562053,
+   "lat_p50_ms": 1.6842590412124991,
+   "lat_p95_ms": 1.9265399896539748,
+   "lat_p99_ms": 2.0386525988578796,
+   "n_batches": 698,
+   "qps": 5937.3289709645815
+  },
+  {
+   "batch": 10,
+   "target": 0.95,
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 7,
+   "mode": 0,
+   "probes": 256,
+   "recall_tie": 0.9683667621776505,
+   "lat_mean_ms": 1.81263618312648,
+   "lat_p50_ms": 1.810474437661469,
+   "lat_p95_ms": 2.1039181388914585,
+   "lat_p99_ms": 2.2455098363570865,
+   "n_batches": 698,
+   "qps": 5523.414079746232
+  },
+  {
+   "batch": 10,
+   "target": 0.99,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 1024,
+   "recall_tie": 0.9916189111747851,
+   "lat_mean_ms": 2.2268763347729017,
+   "lat_p50_ms": 2.19772441778332,
+   "lat_p95_ms": 2.449807117227465,
+   "lat_p99_ms": 2.5720656476914874,
+   "n_batches": 698,
+   "qps": 4550.161029782911
+  },
+  {
+   "batch": 10,
+   "target": 0.99,
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 7,
+   "mode": 0,
+   "probes": 1024,
+   "recall_tie": 0.9916189111747851,
+   "lat_mean_ms": 2.3109022335130667,
+   "lat_p50_ms": 2.306530368514359,
+   "lat_p95_ms": 2.657982159871608,
+   "lat_p99_ms": 2.83152045449242,
+   "n_batches": 698,
+   "qps": 4335.5162960377675
+  },
+  {
+   "batch": 10,
+   "target": 0.99,
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 7,
+   "mode": 0,
+   "probes": 2048,
+   "recall_tie": 0.996002865329513,
+   "lat_mean_ms": 3.0036309892765347,
+   "lat_p50_ms": 2.9470635345205665,
+   "lat_p95_ms": 3.3825337421149015,
+   "lat_p99_ms": 3.6147687374614175,
+   "n_batches": 698,
+   "qps": 3393.2081486756333
+  },
+  {
+   "batch": 10,
+   "target": 0.995,
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 7,
+   "mode": 0,
+   "probes": 2048,
+   "recall_tie": 0.996002865329513,
+   "lat_mean_ms": 3.0051223395984716,
+   "lat_p50_ms": 2.949156449176371,
+   "lat_p95_ms": 3.388902626466006,
+   "lat_p99_ms": 3.7251552776433527,
+   "n_batches": 698,
+   "qps": 3390.80010583798
+  },
+  {
+   "batch": 10,
+   "target": 0.995,
+   "algo": "IVF-RaBitQ (Bitwise)",
+   "bits": 7,
+   "mode": 1,
+   "probes": 2048,
+   "recall_tie": 0.996002865329513,
+   "lat_mean_ms": 3.454328258121573,
+   "lat_p50_ms": 3.4275754587724805,
+   "lat_p95_ms": 3.6445678560994565,
+   "lat_p99_ms": 3.7726045609451826,
+   "n_batches": 698,
+   "qps": 2917.514178836286
+  },
+  {
+   "batch": 10,
+   "target": 0.995,
+   "algo": "IVF-RaBitQ (LUT)",
+   "bits": 7,
+   "mode": 0,
+   "probes": 4096,
+   "recall_tie": 0.9971776504297993,
+   "lat_mean_ms": 4.440673256031421,
+   "lat_p50_ms": 4.379972000606358,
+   "lat_p95_ms": 4.805779771413654,
+   "lat_p99_ms": 5.045639208983629,
+   "n_batches": 698,
+   "qps": 2283.119617800208
+  }
+ ]
+}

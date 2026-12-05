@@ -1,0 +1,158 @@
+{
+ "corpus": "dbpedia-oai3072",
+ "method": "jasper",
+ "batches": [
+  1,
+  10
+ ],
+ "targets": [
+  0.95,
+  0.99
+ ],
+ "lat_nq": 500,
+ "reps": 5,
+ "protocol": "Latency floor at batch 1 / 10 (PVLDB rev10 E1, meta-review item 1): host time vs GPU time per method at the\nTable-4 (tab:lowb) settings, MS MARCO-OpenAI / DBPedia-OpenAI. torch processes; one method per call:\n\n  swann    SWANN (4-bit SynQ MMA + fp16 rerank, G_phi, P = 4096 nearest seeds, shared bound, claims) on the\n           duplicate-safe engine /root/SWANN-dedup (clean_lib.Searcher.run, as claim4.py mode swann); settings =\n           fastest row per (batch, target) of results_clean/lowb_swann_<c>.json\n  cagra    cuVS CAGRA fp16 on its own graph G_cagra64 through the C++ API (scripts_clean/csrc/cagra_lat.cu,\n           libcuvs 26.10): one raft::device_resources on a dedicated stream, pooled workspace (1 GiB,\n           pre-grown), preallocated outputs, no sync inside the call. Variants: \"cpp\" (plain calls) and\n           \"cpp_graph\" (the call captured once into a CUDA graph and replayed; the query is copied into the\n           graph's static input buffer before the timer). Settings = fastest row per (batch, target) of\n           lowb_cagra16_<c>.json (single_cta / multi_cta, itopk, width, team).\n  jasper   Jasper (own Vamana graph built with L2, R = 64, alpha 1.2; arms fp16 / rabitq-4), settings from\n           lowb_jasperl2_<c>.json (Table-4 Jasper rows); Jasper's Python API (allocates outputs per call)\n  rabitq   cuVS IVF-RaBitQ (C++ API via /root/SWANN/bench/cuvs_rabitq.py: own raft handle, outputs allocated\n           per call, stream sync inside the call), settings from lowb_rabitq_<c>.json\nThe Python-API CAGRA variants (default per-call resources = Table 4, reused resources + preallocated outputs,\npersistent kernel) are measured by latfloor_cagra_py.py in the cuVS env.\nPasses per setting: scripts_clean/latlib.py (host best-of-5 = Table-4 protocol, host first-shot, CUDA events,\npre-queued GPU busy time, 256 MB L2 flush single shot, torch.profiler kernel sums). Recall@10 (tie-aware, cached\nfp64 k-th) of the timed queries is recorded for every variant.\nusage: python3 latfloor.py --method swann --data DIR --out results_clean/latfloor/swann_<c>.json\n",
+ "passes": "Shared timing passes for the latency-floor study (PVLDB rev10 E1), torch processes (SWANN, CAGRA C++ API,\nJasper, cuVS IVF-RaBitQ). One `measure(call, batches, ...)` per setting; every pass is per batch (query or\n10-query batch), queries already resident on the device, results left on the device.\n\n  host        host perf_counter around call + stream synchronize; per batch best of R after a warm-up = the\n              Table-4 (lowb) protocol (\"host_best\"); also the first of the R repeats (\"host_first\", no\n              same-query re-run in between, i.e. the previous query's data is what sits in L2)\n  event       CUDA events recorded on the current stream immediately before / after the call (\"ev_best\",\n              \"ev_first\"): GPU-side span between the two points, *including* GPU idle time while the host is\n              still launching (launch-bound gaps)\n  prequeued   a torch.cuda._sleep spin kernel (longer than the call's host time) is enqueued first, then the\n              start event, the call, the end event: every launch the call makes before it blocks is queued\n              while the GPU is still spinning, so the event span is the device execution time with host\n              launch gaps removed (\"busy\"). If the call blocks the host internally (a stream/device sync or a\n              D2H read inside), the host call time exceeds the spin (\"blocked\" = fraction of calls) and the\n              span then includes whatever the host launches after the internal sync.\n  flushed     before each batch a 256 MB device buffer is overwritten (evicts the 128 MB L2), synchronize,\n              then ONE timed call (host + event) -- cold-L2 single shot\n  profiler    torch.profiler (CUPTI activity tracing; needs no performance counters) over the first\n              `prof_n` batches: summed device time of kernels, of memcpy and of memset per batch, and their\n              counts (\"kern_us\", \"n_kernels\", ...)\nReported per pass: p50 / p95 / mean in ms (profiler: per-batch mean in us).\n",
+ "api": "Jasper Python API (g.search / g.search_rabitq; outputs allocated per call)",
+ "graph_file": "/root/swann_data/dbpedia-oai3072/jasper_l2_R64_a1.2.jasper",
+ "rows": [
+  {
+   "batch": 1,
+   "target": 0.95,
+   "arm": "rabitq-4",
+   "beam_width": 32,
+   "table4_p50_ms": 1.698465901426971,
+   "table4_recall": 0.9534999999999999,
+   "variant": "jasper",
+   "recall_timed": 0.9548000000000001,
+   "host_best": {
+    "p50": 1.6988103743642569,
+    "p95": 2.0101900096051395,
+    "mean": 1.712912738788873,
+    "n": 500
+   },
+   "host_first": {
+    "p50": 3.0702140647917986,
+    "p95": 3.7936319829896092,
+    "mean": 3.071473568212241,
+    "n": 500
+   },
+   "ev_best": {
+    "p50": 1.6989120244979858,
+    "p95": 2.012504017353058,
+    "mean": 1.7129180793762206,
+    "n": 500
+   },
+   "ev_first": {
+    "p50": 3.074128031730652,
+    "p95": 3.7962143301963804,
+    "mean": 3.081705018997192,
+    "n": 500
+   },
+   "prequeued_best": {
+    "p50": 1.6888799667358398,
+    "p95": 2.0006894946098326,
+    "mean": 1.7053463025093079,
+    "n": 500
+   },
+   "prequeued_first": {
+    "p50": 3.0672800540924072,
+    "p95": 3.7793008089065547,
+    "mean": 3.0681279377937316,
+    "n": 500
+   },
+   "prequeued_blocked_frac": 1.0,
+   "prequeued_spin_ms": 6.0305700288154185,
+   "flushed_host": {
+    "p50": 3.2836785539984703,
+    "p95": 4.014291858766228,
+    "mean": 3.3280741181224585,
+    "n": 500
+   },
+   "flushed_ev": {
+    "p50": 3.2755680084228516,
+    "p95": 4.007393789291382,
+    "mean": 3.3201930856704713,
+    "n": 500
+   },
+   "profiler": {
+    "kern_us": 2986.8751799999973,
+    "n_kernels": 6.0,
+    "memcpy_us": 0.994210000001774,
+    "n_memcpy": 1.0,
+    "memset_us": 0.0,
+    "n_memset": 0.0,
+    "batches": 100
+   }
+  },
+  {
+   "batch": 10,
+   "target": 0.95,
+   "arm": "rabitq-4",
+   "beam_width": 32,
+   "table4_p50_ms": 2.0347099052742124,
+   "table4_recall": 0.9534999999999999,
+   "variant": "jasper",
+   "recall_timed": 0.9548000000000001,
+   "host_best": {
+    "p50": 2.059927093796432,
+    "p95": 2.8586175292730327,
+    "mean": 2.141216527670622,
+    "n": 50
+   },
+   "host_first": {
+    "p50": 3.812972456216812,
+    "p95": 5.386593076400458,
+    "mean": 3.895147959701717,
+    "n": 50
+   },
+   "ev_best": {
+    "p50": 2.055727958679199,
+    "p95": 2.8576352715492246,
+    "mean": 2.1406611371040345,
+    "n": 50
+   },
+   "ev_first": {
+    "p50": 3.83241605758667,
+    "p95": 5.385382413864135,
+    "mean": 3.9344185543060304,
+    "n": 50
+   },
+   "prequeued_best": {
+    "p50": 2.0453439950942993,
+    "p95": 2.848174428939819,
+    "mean": 2.1312403321266173,
+    "n": 50
+   },
+   "prequeued_first": {
+    "p50": 3.822383999824524,
+    "p95": 5.373676896095275,
+    "mean": 3.9196479988098143,
+    "n": 50
+   },
+   "prequeued_blocked_frac": 1.0,
+   "prequeued_spin_ms": 8.575852587819098,
+   "flushed_host": {
+    "p50": 4.0110088884830475,
+    "p95": 5.543047422543167,
+    "mean": 4.12193616386503,
+    "n": 50
+   },
+   "flushed_ev": {
+    "p50": 4.0015199184417725,
+    "p95": 5.5354928255081175,
+    "mean": 4.113560290336609,
+    "n": 50
+   },
+   "profiler": {
+    "kern_us": 3865.74846,
+    "n_kernels": 6.0,
+    "memcpy_us": 0.9938799999999526,
+    "n_memcpy": 1.0,
+    "memset_us": 0.0,
+    "n_memset": 0.0,
+    "batches": 50
+   }
+  }
+ ]
+}

@@ -1,0 +1,403 @@
+{
+ "corpus": "dbpedia-oai3072",
+ "targets": [
+  0.95,
+  0.99
+ ],
+ "rows": [
+  {
+   "row": "CAGRA (fp16)",
+   "files": [
+    "results/frontier/cuvs16_dbpedia-oai3072_G_cagra64_cpp.json"
+   ],
+   "n_settings": 80,
+   "0.95": {
+    "qps": 69465.22201626,
+    "recall_tie": 0.9522499999999999,
+    "setting": {
+     "algo": "single_cta",
+     "itopk": 64,
+     "width": 1
+    },
+    "file": "results/frontier/cuvs16_dbpedia-oai3072_G_cagra64_cpp.json"
+   },
+   "0.99": {
+    "qps": 11035.763838791032,
+    "recall_tie": 0.99175,
+    "setting": {
+     "algo": "multi_cta",
+     "itopk": 384,
+     "width": 2
+    },
+    "file": "results/frontier/cuvs16_dbpedia-oai3072_G_cagra64_cpp.json"
+   }
+  },
+  {
+   "row": "Random-seed walk",
+   "files": [
+    "results/table2/attrib7u/dbpedia-oai3072_r2_rand_cagraG_fp16_tc_L10B4096.json",
+    "results/table2/attrib7u/dbpedia-oai3072_r2_rand_cagraG_fp16_tc_L12B4096.json",
+    "results/table2/attrib7u/dbpedia-oai3072_r2_rand_cagraG_fp16_tc_L16B4096.json",
+    "results/table2/attrib7u/dbpedia-oai3072_r2_rand_cagraG_fp16_tc_L24B4096.json",
+    "results/table2/attrib7u/dbpedia-oai3072_r2_rand_cagraG_fp16_tc_L32B4096.json",
+    "results/table2/attrib7u/dbpedia-oai3072_r2_rand_cagraG_fp16_tc_L48B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r2_rand_cagraG_fp16_L128B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r2_rand_cagraG_fp16_L192B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r2_rand_cagraG_fp16_L256B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r2_rand_cagraG_fp16_L384B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r2_rand_cagraG_fp16_L512B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r2_rand_cagraG_fp16_L64B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r2_rand_cagraG_fp16_L96B4096.json"
+   ],
+   "n_settings": 156,
+   "0.95": {
+    "qps": 27716.56454857907,
+    "recall_tie": 0.9510000000000001,
+    "setting": {
+     "prec": "fp16",
+     "seeds": "random",
+     "V": 1,
+     "L": 48,
+     "B": 4096,
+     "eps": 0.2,
+     "depth": 0
+    },
+    "file": "results/table2/attrib7u/dbpedia-oai3072_r2_rand_cagraG_fp16_tc_L48B4096.json",
+    "x_prev": 0.3989991501371916
+   },
+   "0.99": {
+    "qps": 7508.479602550684,
+    "recall_tie": 0.99,
+    "setting": {
+     "prec": "fp16",
+     "seeds": "random",
+     "V": 1,
+     "L": 384,
+     "B": 4096,
+     "eps": -1,
+     "depth": 0
+    },
+    "file": "results/table2/attrib7/dbpedia-oai3072_r2_rand_cagraG_fp16_L384B4096.json",
+    "x_prev": 0.6803769736498129
+   }
+  },
+  {
+   "row": "+ seeds from GEMM",
+   "files": [
+    "results/table2/attrib7u/dbpedia-oai3072_r3_near_cagraG_fp16_tc_L10B4096.json",
+    "results/table2/attrib7u/dbpedia-oai3072_r3_near_cagraG_fp16_tc_L12B4096.json",
+    "results/table2/attrib7u/dbpedia-oai3072_r3_near_cagraG_fp16_tc_L16B4096.json",
+    "results/table2/attrib7u/dbpedia-oai3072_r3_near_cagraG_fp16_tc_L24B4096.json",
+    "results/table2/attrib7u/dbpedia-oai3072_r3_near_cagraG_fp16_tc_L32B4096.json",
+    "results/table2/attrib7u/dbpedia-oai3072_r3_near_cagraG_fp16_tc_L48B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L128B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L192B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L256B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L384B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L512B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L64B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L96B4096.json"
+   ],
+   "n_settings": 156,
+   "0.95": {
+    "qps": 33556.0672028842,
+    "recall_tie": 0.9545000000000001,
+    "setting": {
+     "prec": "fp16",
+     "seeds": "nearest",
+     "V": 1,
+     "L": 64,
+     "B": 4096,
+     "eps": 0.15,
+     "depth": 0
+    },
+    "file": "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L64B4096.json",
+    "x_prev": 1.2106863801273129
+   },
+   "0.99": {
+    "qps": 5810.7589185267325,
+    "recall_tie": 0.9902500000000001,
+    "setting": {
+     "prec": "fp16",
+     "seeds": "nearest",
+     "V": 1,
+     "L": 512,
+     "B": 4096,
+     "eps": 0.3,
+     "depth": 0
+    },
+    "file": "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L512B4096.json",
+    "x_prev": 0.7738928819294889
+   }
+  },
+  {
+   "row": "+ branches, claims, bound",
+   "files": [
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L10.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L12.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L128B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L16.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L192B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L24.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L256B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L32.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L384B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L48.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L512B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L64.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L64B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L96B4096.json",
+    "results/table2/attrib7u/dbpedia-oai3072_r3_near_cagraG_fp16_tc_L10B4096.json",
+    "results/table2/attrib7u/dbpedia-oai3072_r3_near_cagraG_fp16_tc_L12B4096.json",
+    "results/table2/attrib7u/dbpedia-oai3072_r3_near_cagraG_fp16_tc_L16B4096.json",
+    "results/table2/attrib7u/dbpedia-oai3072_r3_near_cagraG_fp16_tc_L24B4096.json",
+    "results/table2/attrib7u/dbpedia-oai3072_r3_near_cagraG_fp16_tc_L32B4096.json",
+    "results/table2/attrib7u/dbpedia-oai3072_r3_near_cagraG_fp16_tc_L48B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L128B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L192B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L256B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L384B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L512B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L64B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L96B4096.json"
+   ],
+   "n_settings": 996,
+   "0.95": {
+    "qps": 85169.00889338786,
+    "recall_tie": 0.953,
+    "setting": {
+     "prec": "fp16",
+     "seeds": "nearest",
+     "V": 8,
+     "L": 10,
+     "B": 64,
+     "eps": 0.03,
+     "depth": 0
+    },
+    "file": "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L10.json",
+    "x_prev": 2.5381105711359235
+   },
+   "0.99": {
+    "qps": 16604.8062214024,
+    "recall_tie": 0.99,
+    "setting": {
+     "prec": "fp16",
+     "seeds": "nearest",
+     "V": 12,
+     "L": 48,
+     "B": 64,
+     "eps": 0.2,
+     "depth": 0
+    },
+    "file": "results/table2/attrib7/dbpedia-oai3072_r34_cagraG_fp16_L48.json",
+    "x_prev": 2.8575968224151356
+   }
+  },
+  {
+   "row": "+ our graph",
+   "files": [
+    "results/table2/attrib7/dbpedia-oai3072_r5_phiG_fp16_L10.json",
+    "results/table2/attrib7/dbpedia-oai3072_r5_phiG_fp16_L12.json",
+    "results/table2/attrib7/dbpedia-oai3072_r5_phiG_fp16_L128B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r5_phiG_fp16_L16.json",
+    "results/table2/attrib7/dbpedia-oai3072_r5_phiG_fp16_L192B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r5_phiG_fp16_L24.json",
+    "results/table2/attrib7/dbpedia-oai3072_r5_phiG_fp16_L256B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r5_phiG_fp16_L32.json",
+    "results/table2/attrib7/dbpedia-oai3072_r5_phiG_fp16_L384B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r5_phiG_fp16_L48.json",
+    "results/table2/attrib7/dbpedia-oai3072_r5_phiG_fp16_L512B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r5_phiG_fp16_L64.json",
+    "results/table2/attrib7/dbpedia-oai3072_r5_phiG_fp16_L64B4096.json",
+    "results/table2/attrib7/dbpedia-oai3072_r5_phiG_fp16_L96B4096.json"
+   ],
+   "n_settings": 1008,
+   "0.95": {
+    "qps": 124947.56550760553,
+    "recall_tie": 0.9722500000000001,
+    "setting": {
+     "prec": "fp16",
+     "seeds": "nearest",
+     "V": 2,
+     "L": 10,
+     "B": 64,
+     "eps": 0.01,
+     "depth": 0
+    },
+    "file": "results/table2/attrib7/dbpedia-oai3072_r5_phiG_fp16_L10.json",
+    "x_prev": 1.467054356168584
+   },
+   "0.99": {
+    "qps": 106671.21906635273,
+    "recall_tie": 0.99025,
+    "setting": {
+     "prec": "fp16",
+     "seeds": "nearest",
+     "V": 3,
+     "L": 10,
+     "B": 64,
+     "eps": 0.075,
+     "depth": 0
+    },
+    "file": "results/table2/attrib7/dbpedia-oai3072_r5_phiG_fp16_L10.json",
+    "x_prev": 6.424117068518464
+   }
+  },
+  {
+   "row": "+ 4-bit codes, float unpack",
+   "files": [
+    "results/table2/attrib7/dbpedia-oai3072_r6_phiG_4bit_tc0_L10.json",
+    "results/table2/attrib7/dbpedia-oai3072_r6_phiG_4bit_tc0_L12.json",
+    "results/table2/attrib7/dbpedia-oai3072_r6_phiG_4bit_tc0_L16.json",
+    "results/table2/attrib7/dbpedia-oai3072_r6_phiG_4bit_tc0_L24.json",
+    "results/table2/attrib7/dbpedia-oai3072_r6_phiG_4bit_tc0_L32.json",
+    "results/table2/attrib7/dbpedia-oai3072_r6_phiG_4bit_tc0_L48.json",
+    "results/table2/attrib7/dbpedia-oai3072_r6_phiG_4bit_tc0_L64.json"
+   ],
+   "n_settings": 2772,
+   "0.95": {
+    "qps": 203110.75335392437,
+    "recall_tie": 0.9835,
+    "setting": {
+     "prec": "4bit",
+     "seeds": "nearest",
+     "V": 6,
+     "L": 10,
+     "B": 64,
+     "eps": 0.005,
+     "depth": 32
+    },
+    "file": "results/table2/attrib7/dbpedia-oai3072_r6_phiG_4bit_tc0_L10.json",
+    "x_prev": 1.6255679134585546
+   },
+   "0.99": {
+    "qps": 185669.90475428812,
+    "recall_tie": 0.99075,
+    "setting": {
+     "prec": "4bit",
+     "seeds": "nearest",
+     "V": 6,
+     "L": 10,
+     "B": 64,
+     "eps": 0.05,
+     "depth": 32
+    },
+    "file": "results/table2/attrib7/dbpedia-oai3072_r6_phiG_4bit_tc0_L10.json",
+    "x_prev": 1.7405810712521792
+   }
+  },
+  {
+   "row": "+ SynQ with dp4a",
+   "files": [
+    "results/table2/attrib7/dbpedia-oai3072_r7_phiG_4bit_tc3_L10.json",
+    "results/table2/attrib7/dbpedia-oai3072_r7_phiG_4bit_tc3_L12.json",
+    "results/table2/attrib7/dbpedia-oai3072_r7_phiG_4bit_tc3_L16.json",
+    "results/table2/attrib7/dbpedia-oai3072_r7_phiG_4bit_tc3_L24.json",
+    "results/table2/attrib7/dbpedia-oai3072_r7_phiG_4bit_tc3_L32.json",
+    "results/table2/attrib7/dbpedia-oai3072_r7_phiG_4bit_tc3_L48.json",
+    "results/table2/attrib7/dbpedia-oai3072_r7_phiG_4bit_tc3_L64.json"
+   ],
+   "n_settings": 2772,
+   "0.95": {
+    "qps": 388853.825022142,
+    "recall_tie": 0.9625,
+    "setting": {
+     "prec": "4bit",
+     "seeds": "nearest",
+     "V": 2,
+     "L": 10,
+     "B": 64,
+     "eps": 0.01,
+     "depth": 32
+    },
+    "file": "results/table2/attrib7/dbpedia-oai3072_r7_phiG_4bit_tc3_L10.json",
+    "x_prev": 1.9144915697523741
+   },
+   "0.99": {
+    "qps": 299077.018036675,
+    "recall_tie": 0.9915,
+    "setting": {
+     "prec": "4bit",
+     "seeds": "nearest",
+     "V": 3,
+     "L": 12,
+     "B": 64,
+     "eps": 0.075,
+     "depth": 32
+    },
+    "file": "results/table2/attrib7/dbpedia-oai3072_r7_phiG_4bit_tc3_L12.json",
+    "x_prev": 1.6107996523856012
+   }
+  },
+  {
+   "row": "+ SynQ with MMAs (SWANN)",
+   "files": [
+    "results/frontier/frontD_dbpedia-oai3072_L10.json",
+    "results/frontier/frontD_dbpedia-oai3072_L12.json",
+    "results/frontier/frontD_dbpedia-oai3072_L128.json",
+    "results/frontier/frontD_dbpedia-oai3072_L16.json",
+    "results/frontier/frontD_dbpedia-oai3072_L24.json",
+    "results/frontier/frontD_dbpedia-oai3072_L32.json",
+    "results/frontier/frontD_dbpedia-oai3072_L48.json",
+    "results/frontier/frontD_dbpedia-oai3072_L64.json",
+    "results/frontier/frontD_dbpedia-oai3072_L96.json"
+   ],
+   "n_settings": 3564,
+   "0.95": {
+    "qps": 441972.84969438554,
+    "recall_tie": 0.96175,
+    "setting": {
+     "prec": "4bit",
+     "V": 2,
+     "L": 10,
+     "B": 64,
+     "eps": 0.005,
+     "depth": 64
+    },
+    "file": "results/frontier/frontD_dbpedia-oai3072_L10.json",
+    "x_prev": 1.1366040945314577
+   },
+   "0.99": {
+    "qps": 325359.5493565483,
+    "recall_tie": 0.99,
+    "setting": {
+     "prec": "4bit",
+     "V": 2,
+     "L": 24,
+     "B": 64,
+     "eps": 0.05,
+     "depth": 32
+    },
+    "file": "results/frontier/frontD_dbpedia-oai3072_L24.json",
+    "x_prev": 1.0878788062433147
+   }
+  },
+  {
+   "row": "CAGRA (fp16), our graph",
+   "files": [
+    "results/frontier/cuvs16_dbpedia-oai3072_G_phi_cpp.json"
+   ],
+   "n_settings": 80,
+   "0.95": {
+    "qps": 209607.35149090158,
+    "recall_tie": 0.9634999999999999,
+    "setting": {
+     "algo": "single_cta",
+     "itopk": 16,
+     "width": 2
+    },
+    "file": "results/frontier/cuvs16_dbpedia-oai3072_G_phi_cpp.json"
+   },
+   "0.99": {
+    "qps": 70190.09110195728,
+    "recall_tie": 0.9910000000000001,
+    "setting": {
+     "algo": "single_cta",
+     "itopk": 64,
+     "width": 1
+    },
+    "file": "results/frontier/cuvs16_dbpedia-oai3072_G_phi_cpp.json"
+   }
+  }
+ ]
+}
