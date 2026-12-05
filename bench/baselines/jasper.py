@@ -320,7 +320,11 @@ def main():
     a = ap.parse_args()
     if a.cmd == "mem" and isinstance(a.beam, list):
         a.beam = a.beam[0]
+    here = str(Path(__file__).resolve().parent)    # this file is jasper.py too: import the package, not it
+    saved = sys.path[:]
+    sys.path[:] = [p for p in sys.path if p not in ("", here) and Path(p).resolve() != Path(here)]
     import jasper                                   # Jasper's Python package (see the module docstring)
+    sys.path[:] = saved
     ds = Data(a.data, nq=200 if a.subset else 0, subset=a.subset)
     a.tmp = a.tmp or ds.root
     a.tmp.mkdir(parents=True, exist_ok=True)
