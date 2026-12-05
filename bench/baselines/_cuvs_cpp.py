@@ -1,10 +1,12 @@
-"""Load cuVS's own GPU IVF-RaBitQ (csrc/cuvs_rabitq.cu) as a torch extension.
+"""Load the C++ cuVS harnesses (csrc/cuvs_rabitq.cu, csrc/cagra_lat.cu) as torch extensions.
 
-cuVS 26.10 ships the extended multi-bit IVF-RaBitQ only in C++ (not in its C API
-or Python package), so this links the library directly: the baseline is the
-library's code, not a reimplementation. Headers and shared libraries come from the
-cuVS wheels; set CUVS_HOME to the site-packages directory of the environment that
-has `pip install cuvs-cu12==26.10.*` (the one that holds libcuvs/, libraft/, ...).
+Both baselines are timed through cuVS's C++ API, as in cuVS Bench: IVF-RaBitQ because cuVS
+26.10 ships the extended multi-bit IVF-RaBitQ only in C++ (not in its C API or Python package),
+CAGRA so that cuvs::neighbors::cagra::search() is called directly, without the Python binding's
+per-call cost. This links the library itself: the baselines are the library's code, not a
+reimplementation. Headers and shared libraries come from the cuVS wheels; set CUVS_HOME to the
+site-packages directory of the environment that has `pip install cuvs-cu12==26.10.*` (the one
+that holds libcuvs/, libraft/, ...).
 """
 import ctypes
 import os
@@ -12,13 +14,12 @@ from pathlib import Path
 
 from torch.utils.cpp_extension import load
 
-_EXT = None
+_EXT = {}
 
 
-def ext():
-    global _EXT
-    if _EXT is not None:
-        return _EXT
+def _load(name, source, defines=()):
+    if name in _EXT:
+        return _EXT[name]
     home = os.environ.get("CUVS_HOME")
     if not home:
         raise SystemExit("set CUVS_HOME to the site-packages directory of a cuVS 26.10 install")
@@ -44,10 +45,21 @@ def ext():
         f = cuvs / dep
         if f.exists():
             ctypes.CDLL(str(f), mode=ctypes.RTLD_GLOBAL)
-    src = Path(__file__).resolve().parent / "csrc" / "cuvs_rabitq.cu"
-    _EXT = load(name="swann_bench_cuvs_rabitq", sources=[str(src)], extra_include_paths=inc,
-                extra_cflags=["-O3", "-std=c++20"],
-                extra_cuda_cflags=["-O3", "-std=c++20", "--expt-relaxed-constexpr", "--expt-extended-lambda"],
-                extra_ldflags=[f"-L{libs[0]}", "-lcuvs"] + [f"-Wl,-rpath,{d}" for d in libs],
-                verbose=False)
-    return _EXT
+    src = Path(__file__).resolve().parent / "csrc" / source
+    flags = ["-O3", "-std=c++20", *defines]
+    _EXT[name] = load(name=name, sources=[str(src)], extra_include_paths=inc, extra_cflags=flags,
+                      extra_cuda_cflags=flags + ["--expt-relaxed-constexpr", "--expt-extended-lambda"],
+                      extra_ldflags=[f"-L{libs[0]}", "-lcuvs"] + [f"-Wl,-rpath,{d}" for d in libs],
+                      verbose=False)
+    return _EXT[name]
+
+
+def rabitq_ext():
+    """cuVS IVF-RaBitQ: build(X, lists, bits, iters, ip) / search(index, Q, k, probes, mode)."""
+    return _load("swann_bench_cuvs_rabitq", "cuvs_rabitq.cu")
+
+
+def cagra_ext():
+    """cuVS CAGRA: create(X16, G, ip, stream, pool_bytes) / search(id, Q16, ids, dist, itopk,
+    width, algo, team, maxit, persistent) / capture / replay / release."""
+    return _load("swann_bench_cagra_lat", "cagra_lat.cu", ("-DRAFT_SYSTEM_LITTLE_ENDIAN=1",))

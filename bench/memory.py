@@ -124,7 +124,7 @@ def torch_used():
 def rabitq_child(a):
     import torch
     sys.path.insert(0, str(BASE))
-    from _cuvs_rabitq import ext
+    from _cuvs_cpp import rabitq_ext as ext
     m = ext(); torch.zeros(1, device="cuda"); base = torch_used()
     man, ip, Xc, Qc = load(a.data)
     r = dict(mode="rabitq", corpus=man["corpus"], bits=a.bits, lists=4096, probes=a.probes, baseline_gib=base / GIB)

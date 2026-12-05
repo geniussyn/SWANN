@@ -11,7 +11,7 @@ per dimension, LUT and Bitwise search modes.
             recall@100 text.
 
 Runs in the main environment (torch); the extension is compiled against the cuVS
-wheels found under CUVS_HOME (see _cuvs_rabitq.py).
+wheels found under CUVS_HOME (see _cuvs_cpp.py).
 
 usage:
   CUVS_HOME=<site-packages> python rabitq.py sweep --data $DATA/<c> --out results/rabitq_<c>.json
@@ -34,7 +34,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _cuvs_rabitq import ext                                                 # noqa: E402
+from _cuvs_cpp import rabitq_ext as ext                                     # noqa: E402
 from _util import Data, draws_for, make_batch, recall, tune, write_json     # noqa: E402
 
 MODE = {0: "LUT", 1: "Bitwise"}

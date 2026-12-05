@@ -28,7 +28,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _util import Data, draws_for, make_batch, recall, write_json     # noqa: E402
-from _cuvs_rabitq import ext                                          # noqa: E402
+from _cuvs_cpp import rabitq_ext as ext                                     # noqa: E402
 
 MODE = {0: "LUT", 1: "Bitwise"}
 
