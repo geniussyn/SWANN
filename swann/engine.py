@@ -6,6 +6,18 @@ branches of one query share a distance table with claims (`shared_cache`,
 `exclusive`), a bound on the answer (`shared_bound`), and stop by the slack
 `stop_eps` against the query's current k-th distance.
 
+Claims come in two modes (`claim`, Section 4 of the paper):
+
+  "evaluation"  a branch claims a neighbour when it starts to evaluate it; each
+                node is evaluated at most once per query and kept only by its
+                owner. The table is probed for every neighbour of every
+                expansion. Faster when shared evaluations dominate: large
+                batches and high recall (the whole-set results of the paper).
+  "expansion"   a branch claims a node only when it selects it for expansion
+                and skips nodes another branch has claimed; evaluations are not
+                shared (each branch keeps its own visited table). One table
+                lookup per expansion: faster at batches of 1 and 10 (Table 4).
+
 The semantics are fixed here so that every caller searches the same way:
 
   queue      best-L over everything evaluated so far, sorted by (distance, id),
@@ -25,6 +37,8 @@ Stored formats: fp32, fp16, and 4-bit codes of the rotated vectors
   "dp4a"   the same 12-bit integer score with __dp4a on CUDA cores (bit-identical)
   "float"  unpack the codes to floats on CUDA cores (the 4-bit CUDA-core variant)
   "int4"   SynQ on int4 MMAs (sm_80/sm_86/sm_89/sm_90 only)
+  "fp16mma" the same integer counts on FP16 MMAs with fp32 accumulation
+           (bit-identical; for parts whose int8 Tensor Core rate is cut)
 """
 from __future__ import annotations
 
@@ -37,8 +51,9 @@ POLICY_ROUND_ROBIN = 1   # give each seed lineage its turn
 
 METRIC_IP = 0   # distance = 1 - dot. Vectors must be L2-normalised.
 METRIC_L2 = 1   # distance = ||q - x||^2
-NCTR = 10        # expansions, distance evals, hash failures, exhausted,
-                # cache hits, cache slots claimed
+NCTR = 11        # expansions, distance evals, hash failures, exhausted,
+                # cache hits, cache slots claimed, ..., claim-table lookups
+CLAIM_MODES = {"evaluation": 1, "expansion": 2}
 
 def ext():
     """The compiled search extension (built on first use, then cached)."""
@@ -46,7 +61,7 @@ def ext():
     return search_ext()
 
 
-SCORING = {"float": 0, "int4": 1, "mma": 2, "dp4a": 3}
+SCORING = {"float": 0, "int4": 1, "mma": 2, "dp4a": 3, "fp16mma": 5}
 
 
 def set_scoring(mode: str) -> None:
@@ -246,7 +261,8 @@ class SearchState:
     bound: torch.Tensor = None
     # Exclusive: a node claimed by one branch is off limits to the others, which
     # forces their trajectories apart. Needs the shared cache to be on.
-    exclusive: bool = False
+    # 0 = off, 1 = claims at evaluation, 2 = claims at expansion (CLAIM_MODES).
+    exclusive: int = 0
 
     @property
     def shape(self):
@@ -284,7 +300,11 @@ class SearchState:
 
     @property
     def cache_hits(self) -> torch.Tensor:     # [Q, J] distances another branch had done
-        return self.counters[..., 4]
+        return self.counters[..., 4]           # (claims at expansion: expansions refused)
+
+    @property
+    def claim_probes(self) -> torch.Tensor:   # [Q, J] claim-table lookups
+        return self.counters[..., 10]
 
     def check(self):
         """Raise if the visited table overflowed, which means nodes were dropped.
@@ -418,14 +438,19 @@ def init_states(X, Qv, seeds, L=16, B=16, D=None,
                 stop_eps=-1.0, kstop=10, shared_cache=False,
                 shared_bound=False, exclusive=False, stall_patience=0,
                 crowd_frac=0.0, elide_visited=False, xscale=None,
-                xbits=4) -> SearchState:
+                xbits=4, claim="evaluation") -> SearchState:
     """One state per (query, branch).
 
     `seeds` is int32 [Q, J] for one entry per branch, or [Q, J, V] for V entries
     sharing one branch's queue, visited table and budget. -1 is an empty slot.
     The S form is the one that matters: several entries in one state cost barely
     more than one, where several branches cost several times as much.
+
+    `claim` ("evaluation" or "expansion") is the claim mode used when
+    `exclusive` is on (see the module docstring).
     """
+    if claim not in CLAIM_MODES:
+        raise ValueError(f"claim must be one of {sorted(CLAIM_MODES)}")
     assert X.is_cuda and X.is_contiguous() and X.dtype in (
         torch.float32, torch.float16, torch.uint8)
     assert Qv.is_cuda and Qv.dtype == torch.float32 and Qv.is_contiguous()
@@ -439,8 +464,10 @@ def init_states(X, Qv, seeds, L=16, B=16, D=None,
     # claimed, so the per-branch visited table is redundant: H = 1 switches it
     # off, dropping a global probe per candidate and the clear before every
     # search. Only with one seed per branch -- otherwise init needs it to dedup
-    # repeated seeds.
-    elide = bool(elide_visited and exclusive and shared_cache and J > 1 and V == 1)
+    # repeated seeds -- and only with claims at evaluation: claims at expansion
+    # do not share evaluations, so every branch needs its own table.
+    elide = bool(elide_visited and exclusive and shared_cache and J > 1 and V == 1
+                 and claim == "evaluation")
     H = 1 if elide else visited_size(B, D)
     dev = X.device
     # Everything below is written in full by init_kernel before it is read --
@@ -468,7 +495,7 @@ def init_states(X, Qv, seeds, L=16, B=16, D=None,
         st.cache_id = torch.empty((0, 0), dtype=torch.int32, device=dev)
         st.cache_d = torch.empty((0, 0), dtype=torch.float32, device=dev)
         st.cache_epoch, cache_clear = 1, False
-    st.exclusive = bool(exclusive and shared_cache and J > 1)
+    st.exclusive = CLAIM_MODES[claim] if (exclusive and shared_cache and J > 1) else 0
     st.bound = (torch.empty((Q,), dtype=torch.float32, device=dev)
                 if (shared_bound and J > 1)
                 else torch.empty((0,), dtype=torch.float32, device=dev))
@@ -692,12 +719,12 @@ def search(X, G, Qv, seeds, k=10, L=16, B=16, metric=METRIC_IP, team_size=None,
            policy=POLICY_BEST, stop_eps=-1.0, shared_cache=False,
            shared_bound=False, exclusive=False, stall_patience=0, crowd_frac=0.0,
            elide_visited=False, chunk=0, codes=None, deg=None, xscale=None,
-           xbits=4):
+           xbits=4, claim="evaluation"):
     """init -> advance(budget) -> per-branch best-k -> merged top-k. One shot.
 
     `deg` is (deg[N], max_deg) from `graph_degrees(G)`; pass `deg="auto"` to
     derive it here. It is a cost, not an answer: the top-k is identical with and
-    without it.
+    without it. `claim` selects the claim mode when `exclusive` is on.
     """
     if deg == "auto":
         deg = graph_degrees(G)
@@ -710,7 +737,8 @@ def search(X, G, Qv, seeds, k=10, L=16, B=16, metric=METRIC_IP, team_size=None,
                      stop_eps=stop_eps, kstop=k, shared_cache=shared_cache,
                      shared_bound=shared_bound, exclusive=exclusive,
                      stall_patience=stall_patience, crowd_frac=crowd_frac,
-                     elide_visited=elide_visited, xscale=xscale, xbits=xbits)
+                     elide_visited=elide_visited, xscale=xscale, xbits=xbits,
+                     claim=claim)
     if chunk:
         advance_chunked(X, G, Qv, st, B, chunk, codes=codes, deg=deg,
                         xscale=xscale, xbits=xbits)

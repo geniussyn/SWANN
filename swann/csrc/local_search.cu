@@ -34,13 +34,15 @@
 #define BLOCK   128
 #define MAXL    512   // L, the queue width, may not exceed this
 #define MAXD    128   // D, the graph out-degree, may not exceed this (== BLOCK)
-#define NCTR   10     // [0] expansions, [1] distance evals, [2] hash failures,
+#define NCTR   11     // [0] expansions, [1] distance evals, [2] hash failures,
                       // [3] exhausted, [4] cache hits, [5] cache slots claimed,
                       // [6] stopped because the k-th best stopped moving,
-                      // [7] lineages retired for expanding into covered ground,
+                      // [7] lineages retired for expanding into covered ground (and
+                      //     duplicates kept out of a list),
                       // [8] candidates that beat the queue's worst (effective
                       //     fan-out: how much of an adjacency list can matter),
-                      // [9] expansions those were counted over
+                      // [9] expansions those were counted over,
+                      // [10] claim-table lookups
 #define CPROBE  32    // bounded probe into the shared cache; a miss just recomputes
 
 // H == 1 means the per-branch visited table is switched off. In exclusive mode
@@ -59,6 +61,16 @@
 // entries, 94% of pairs end up recovering overlapping fragments -- the entries
 // funnel into one basin, so diversity has to come from the trajectories rather
 // than from where they start.
+//
+// Claim modes (`exclusive`). 1 = claims at EVALUATION (the paper's default for
+// whole-set batches): a branch claims a neighbour in the per-query table when it
+// starts to evaluate it, so every node is evaluated at most once per query and
+// only its owner keeps it; the table is probed for every neighbour of every
+// expansion. 2 = claims at EXPANSION (the paper's choice at batches of 1 and
+// 10): evaluations are not shared (each branch keeps its own visited table and
+// computes its own distances), and a branch claims a node only when it selects
+// it for expansion, skipping nodes another branch has already claimed -- one
+// table lookup per expansion instead of one per neighbour.
 static const int POLICY_BEST = 0;          // always the nearest unexpanded candidate
 static const int POLICY_ROUND_ROBIN = 1;   // nearest unexpanded of lineage (step % V)
 
@@ -372,6 +384,30 @@ __device__ __forceinline__ void cache_publish(int* table, float* dist, int pos,
     ((volatile float*)dist)[pos] = d;
     __threadfence();
     ((volatile int*)table)[pos] = ((epoch & CEPOCH_MASK) << CKEY_BITS) | (key + 1);
+}
+
+// Duplicate-safe lists. With the visited table elided (H == 1), a node can reach
+// a branch's list twice only if it was queued without a successful claim (the
+// claim-table probe ran out of room). Such a candidate is checked against the
+// list before it is kept; a claimed node is new to every list, so the scan is
+// rare. Kept out of line so it does not change the expansion loop's registers.
+__device__ __noinline__ bool in_list(const int* s_id, int L, int kv) {
+    for (int i = 0; i < L; ++i) if (s_id[i] == kv) return true;
+    return false;
+}
+// A branch claims its seeds (its unexpanded list entries before the first
+// expansion) in claims-at-evaluation mode, so that no other branch evaluates
+// and keeps them a second time.
+__device__ __noinline__ void claim_seeds(const int* s_id, const float* s_d, const unsigned char* s_e, int L,
+                                         int* cid, float* cdd, int Hc, int epoch, int tid, int* ctr) {
+    for (int i = tid; i < L; i += BLOCK) {
+        if (s_id[i] >= 0 && s_e[i] == 0) {
+            int cst = CACHE_MINE;
+            const int pos = cache_slot(cid, Hc, s_id[i], epoch, &cst);
+            atomicAdd(&ctr[10], 1);
+            if (pos >= 0 && cst == CACHE_MINE) cache_publish(cid, cdd, pos, s_id[i], epoch, s_d[i]);
+        }
+    }
 }
 
 // The shared copy of the query. At d >= 1536 shared memory is what caps
@@ -738,6 +774,98 @@ __device__ __forceinline__ void tc8b_tile(const unsigned char* __restrict__ X, i
     hA = c[0]; nA = c[1]; lA = la; hB = c[2]; nB = c[3]; lB = lb;
 }
 
+// SynQ on FP16 MMAs (set_tc4(5)): the same integer counts, for parts whose dense int8 Tensor-Core rate is
+// cut (Blackwell Ultra). Same operands as tc8_tile -- 16 candidates on M (g, g+8), the query's planes on N
+// (column 0 = qq >> 8 <= 15, 1 = ones, 2 = qq & 255) -- as fp16 values on mma.m16n8k16 .f32.f16.f16.f32.
+// Codes: a code word w holds nibbles n0..n7 (dims 8w..8w+7, low nibble first). Masking w and w >> 8 with
+// 0x000F000F / 0x00F000F0 leaves, in each 16-bit half, a value below 2^8 -- an fp16 SUBNORMAL whose value is
+// the bit pattern times 2^-24: (n0, n4), (16 n1, 16 n5), (n2, n6), (16 n3, 16 n7), times 2^-24. The factor 16
+// of the odd nibbles is divided out of the query side instead (q / 16 is exact in fp16: q <= 255 has 8
+// significant bits), so every product is n_i q_i 2^-24 exactly, with no conversion instruction: one SHF and
+// four LOP3 per code word (8 dims) where the int8 path needs one SHF and two LOP3.
+// Query planes in shared memory (prologue below): per code word one uint4 = four half2
+//     ( (q0, q4), (q1/16, q5/16), (q2, q6), (q3/16, q7/16) )
+// for the hi plane and for the lo plane; the ones column is one 16-slot block of the constant uint4
+// ((1,1), (1/16,1/16), x2) that the lanes of columns 1 and 3..7 read without advancing (columns 3..7 are never
+// read back), so every lane addresses its operand with the same immediate offsets and only the per-round
+// pointer step differs (16 or 0). Word w = 16k + 4t + j (lane t, uint4 round k, word j of the uint4) is stored
+// at slot 16k + 4j + t, so the four t-lanes of one load read four consecutive uint4 (no bank conflict).
+// m16n8k16 .f16 layout: a0 = row g k{2t,2t+1}, a1 = row g+8 same k, a2 = row g k{2t+8,2t+9}, a3 = row g+8;
+// b0 = col g k{2t,2t+1}, b1 = col g k{2t+8,2t+9}; c0,c1 = row g cols 2t,2t+1, c2,c3 = row g+8.
+// Exactness: every count is K 2^-24 with integer K <= 15 * 255 * d < 2^24 for d <= 4096 (host-checked), so
+// every partial sum is a multiple of 2^-24 below 1 and representable in fp32; c * 2^24 is the integer count.
+// Bitwise equality with the int8 path is checked by tests/test_index.py, not assumed: the Tensor Core's fp32
+// accumulation is not specified as IEEE.
+#define TC16_SCALE 16777216.f
+__device__ __forceinline__ void mma_f16(float* c, unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+                                        unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ unsigned tc16_h2(float a, float b) {
+    const __half2 h = __floats2half2_rn(a, b);                 // a -> low half
+    return *reinterpret_cast<const unsigned*>(&h);
+}
+// Query planes for set_tc4(5): uint4 [2 * (dim / 8) + 16] (hi plane, lo plane, ones block), see above. Word w of the
+// codes covers dims 8w..8w+7; qq[i] its 12-bit query values.
+__device__ __forceinline__ void tc16_store_word(uint4* hq, int dim, int w, const int* qq) {
+    const int nw = dim >> 3;
+    const int slot = (w & ~15) | ((w & 3) << 2) | ((w >> 2) & 3);
+    const float s16 = 0.0625f;
+    float h[8], l[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) { h[i] = (float)(qq[i] >> 8); l[i] = (float)(qq[i] & 255); }
+    hq[slot]      = make_uint4(tc16_h2(h[0], h[4]), tc16_h2(h[1] * s16, h[5] * s16),
+                               tc16_h2(h[2], h[6]), tc16_h2(h[3] * s16, h[7] * s16));
+    hq[nw + slot] = make_uint4(tc16_h2(l[0], l[4]), tc16_h2(l[1] * s16, l[5] * s16),
+                               tc16_h2(l[2], l[6]), tc16_h2(l[3] * s16, l[7] * s16));
+    if (w < 16)                                                // d >= 128: words 0..15 exist
+        hq[2 * nw + w] = make_uint4(tc16_h2(1.f, 1.f), tc16_h2(s16, s16), tc16_h2(1.f, 1.f), tc16_h2(s16, s16));
+}
+// One warp, 16 candidates k_v[base..base+16). Returns as tc8_tile (lanes t == 0: hi / ones / lo counts of
+// candidates base+g and base+g+8), the same integers.
+__device__ __forceinline__ void tc16_tile(const unsigned char* __restrict__ X, int dim,
+                                          const uint4* __restrict__ hq,
+                                          const int* k_v, int base, int n, int lane,
+                                          int& hA, int& nA, int& lA, int& hB, int& nB, int& lB) {
+    const int g = lane >> 2, t = lane & 3;
+    const int va = (base + g < n) ? k_v[base + g] : k_v[base];
+    const int vb = (base + g + 8 < n) ? k_v[base + g + 8] : k_v[base];
+    const size_t row = (size_t)(dim >> 1);
+    const uint4* pa = reinterpret_cast<const uint4*>(X + (size_t)va * row) + t;
+    const uint4* pb = reinterpret_cast<const uint4*>(X + (size_t)vb * row) + t;
+    const int nw = dim >> 3;
+    const bool plane = (g == 0) || (g == 2);
+    const uint4* qp = hq + (g == 0 ? t : g == 2 ? nw + t : 2 * nw + t);   // columns 1, 3..7: the ones block
+    const int qstep = plane ? 16 : 0;                                     // slots a round (0: ones block)
+    // two accumulator sets (the MMAs on w and on w >> 8) halve the dependent-MMA chain per tile; each set's
+    // count is a partial sum of the exact one, so both stay integer multiples of 2^-24 below 1.
+    float c[4] = {0.f, 0.f, 0.f, 0.f}, e[4] = {0.f, 0.f, 0.f, 0.f};
+    const int nk = dim >> 7;
+    for (int k = 0; k < nk; ++k) {
+        const uint4 xa = __ldg(pa + k * 4), xb = __ldg(pb + k * 4);
+        const unsigned wa[4] = {xa.x, xa.y, xa.z, xa.w}, wb[4] = {xb.x, xb.y, xb.z, xb.w};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint4 q = qp[4 * j];
+            const unsigned sa = wa[j] >> 8, sb = wb[j] >> 8;
+            mma_f16(c, wa[j] & 0x000F000Fu, wb[j] & 0x000F000Fu, wa[j] & 0x00F000F0u, wb[j] & 0x00F000F0u, q.x, q.y);
+            mma_f16(e, sa & 0x000F000Fu, sb & 0x000F000Fu, sa & 0x00F000F0u, sb & 0x00F000F0u, q.z, q.w);
+        }
+        qp += qstep;
+    }
+    // c, e = K 2^-24 exactly (K < 2^24): scaling by 2^24 is exact, and so is the conversion
+    const int c0 = __float2int_rn(c[0] * TC16_SCALE) + __float2int_rn(e[0] * TC16_SCALE);
+    const int c1 = __float2int_rn(c[1] * TC16_SCALE) + __float2int_rn(e[1] * TC16_SCALE);
+    const int c2 = __float2int_rn(c[2] * TC16_SCALE) + __float2int_rn(e[2] * TC16_SCALE);
+    const int c3 = __float2int_rn(c[3] * TC16_SCALE) + __float2int_rn(e[3] * TC16_SCALE);
+    const int la = __shfl_down_sync(0xffffffffu, c0, 1);   // lane t=1, col 2: low plane
+    const int lb = __shfl_down_sync(0xffffffffu, c2, 1);
+    hA = c0; nA = c1; lA = la; hB = c2; nB = c3; lB = lb;
+}
+
 template <typename XT>
 struct Resident { static const int BLOCKS = 10; };          // fp32 and fp16
 #ifndef NIB4_RESIDENT
@@ -852,6 +980,10 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
     unsigned char* ql = lin  + bid * L;
     int*   cid = (Hc > 0) ? cache_id + (size_t)q * Hc : nullptr;
     float* cdd = (Hc > 0) ? cache_d  + (size_t)q * Hc : nullptr;
+    // Claims at expansion: the table is consulted when a node is selected for
+    // expansion, and evaluation never touches it (HcE == 0).
+    const bool XCL = (exclusive >= 2) && (Hc > 0);
+    const int HcE = XCL ? 0 : Hc;
 
     for (int t = tid; t < dim; t += BLOCK) qstore(&sq[t], Qv[(size_t)q * dim + t]);
     if (TC) {
@@ -903,7 +1035,15 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                 r1 |= (unsigned)((qq >> 4) & 15) << (4 * i);
                 r2 |= (unsigned)(qq & 15) << (4 * i);
             }
-            if (tc4 >= 2) {      // tc4 == 3 (SynQ on CUDA cores, __dp4a) reads the same planes
+            if (tc4 == 5) {      // SynQ on FP16 MMAs: fp16 hi / lo planes + the ones block
+                int qq8[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float x = Qv[(size_t)q * dim + w * 8 + i];
+                    qq8[i] = min(4095, max(0, __float2int_rn((x - qlo) * qinv)));
+                }
+                tc16_store_word(reinterpret_cast<uint4*>(qrow), dim, w, qq8);
+            } else if (tc4 >= 2) {      // tc4 == 3 (SynQ on CUDA cores, __dp4a) reads the same planes
                 // byte planes: word 2w = even coordinates, 2w+1 = odd
                 unsigned h0 = 0u, h1 = 0u, l0 = 0u, l1 = 0u;
                 #pragma unroll
@@ -947,6 +1087,10 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
     for (int i = tid; i < 8; i += BLOCK) s_retired[i] = 0u;
     if (tid == 0) { s_best_k = FLT_MAX; s_stall = 0; s_crowd_run = 0; }
     __syncthreads();
+    if (exclusive == 1 && Hc > 0 && ctr[0] == 0) {   // claims at evaluation: claim the seeds first
+        claim_seeds(s_id, s_d, s_e, L, cid, cdd, Hc, cache_epoch, tid, ctr);
+        __syncthreads();
+    }
 
     for (int step = 0; step < delta; ++step) {
         if (ctr[0] >= max_expansions) break;          // uniform: ctr[0] only moves in tid 0
@@ -1005,7 +1149,18 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                         // retirement set it, so this is a no-op by default.
                         const unsigned li = s_l[i];
                         if (s_retired[li >> 5] & (1u << (li & 31))) continue;
-                        if (!early || s_d[i] <= limit) s_slot = i;
+                        if (!early || s_d[i] <= limit) {
+                            if (XCL) {           // claims at expansion: skip a node another branch claimed
+                                int cst = CACHE_MINE;
+                                const int cpos = cache_slot(cid, Hc, s_id[i], cache_epoch, &cst);
+                                ctr[10] += 1;
+                                if (cpos >= 0 && cst != CACHE_MINE) {
+                                    s_e[i] = 2; ctr[4] += 1; continue;
+                                }
+                                if (cpos >= 0) ctr[5] += 1;
+                            }
+                            s_slot = i;
+                        }
                         break;
                     }
             }
@@ -1037,7 +1192,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
         // rounds with fifteen of sixteen lanes waiting on the shuffle. Here it
         // is one round and no shuffle, and nothing is computed that would not
         // have been: the teams below read the answers instead of fetching them.
-        if (Hc > 0) {
+        if (HcE > 0) {
             for (int i = tid; i < dp; i += BLOCK) {
                 const int v = G[(size_t)p * D + i];
                 int slot = -1, state = CACHE_MINE;
@@ -1070,7 +1225,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
             if (!isnew) { atomicAdd(&s_cov, 1); continue; }
             int slot = -1, state = CACHE_MINE;
             float d = FLT_MAX;
-            if (Hc > 0) { slot = p_slot[i]; d = p_d[i]; state = (int)p_claim[i]; }
+            if (HcE > 0) { slot = p_slot[i]; d = p_d[i]; state = (int)p_claim[i]; }
             const bool others = (slot >= 0) && (state != CACHE_MINE);
             if (exclusive && others) {
                 atomicAdd(&ctr[4], 1); atomicAdd(&s_cov, 1);
@@ -1171,6 +1326,17 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                             finish(idx, (long long)(pk >> 16), (long long)(pk & 0xFFFFull));
                     }
                 }
+            } else if (tc4 == 5) {   // SynQ on FP16 MMAs: the same counts, the same finish()
+                for (int base = wid * 16; base < nc; base += (BLOCK / 32) * 16) {
+                    int hA, nA, lA, hB, nB, lB;
+                    tc16_tile(reinterpret_cast<const unsigned char*>(X), dim, reinterpret_cast<const uint4*>(qrow),
+                              k_v, base, nc, l32, hA, nA, lA, hB, nB, lB);
+                    if ((l32 & 3) == 0) {
+                        const int g = l32 >> 2;
+                        if (base + g < nc)     finish(base + g, 256ll * hA + lA, nA);
+                        if (base + g + 8 < nc) finish(base + g + 8, 256ll * hB + lB, nB);
+                    }
+                }
             } else if (tc4 == 2) {
                 for (int base = wid * 16; base < nc; base += (BLOCK / 32) * 16) {
                     int hA, nA, lA, hB, nB, lB;
@@ -1221,7 +1387,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                     if (isnew) {
                         int slot = -1, state = CACHE_MINE;
                         float d = FLT_MAX;
-                        if (Hc > 0) {
+                        if (HcE > 0) {
                             slot = p_slot[nidx];
                             d = p_d[nidx];
                             state = (int)p_claim[nidx];
@@ -1300,6 +1466,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
         // buffer that phase filled, so nothing a later round needs is produced
         // by an earlier one.
         __syncthreads();
+        if (tid == 0 && HcE > 0) ctr[10] += s_nbr;     // claim-table lookups of the probe phase
 
         // Sort only what can still reach the queue. The builder paid for D
         // neighbours, but a candidate no better than the queue's worst cannot
@@ -1317,6 +1484,13 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
             if (tid < psort) {
                 kv = c_id[tid]; kd = c_d[tid]; kl = c_l[tid];
                 keep = (kv >= 0) && (worst == FLT_MAX || kd <= worst);
+                // Only a candidate queued without a successful claim can already be in this
+                // list: with H > 1 the branch's visited table refuses repeats; with H == 1
+                // (visited table elided) scan only when the claim-table probe failed.
+                const bool unclaimed = (H == 1) && (Hc == 0 || p_slot[tid] < 0);
+                if (keep && unclaimed && in_list(s_id, L, kv)) {
+                    keep = false; atomicAdd(&ctr[7], 1);
+                }
             }
             if (tid == 0) s_nkeep = 0;
             __syncthreads();
@@ -1457,14 +1631,17 @@ static inline size_t shmem_init(int dim, int V, size_t qb) {
 }
 static int g_tc4 = 0;                  // Tensor Core 4-bit expansion, set from Python
 static void set_tc4(int64_t on) {
-    TORCH_CHECK(on >= 0 && on <= 3, "set_tc4: 0 CUDA cores (float unpack), 1 int4 MMA, 2 int8 MMA (SynQ), 3 SynQ on CUDA cores (__dp4a)");
+    TORCH_CHECK(on >= 0 && on <= 5 && on != 4, "set_tc4: 0 CUDA cores (float unpack), 1 int4 MMA, 2 int8 MMA (SynQ), "
+                "3 SynQ on CUDA cores (__dp4a), 5 SynQ on FP16 MMAs");
     g_tc4 = (int)on;
 }
 static inline size_t shmem_tc4(int dim, int Dmax) {
     int nsort = 2; while (nsort < Dmax && nsort < MAXD) nsort <<= 1;
     const size_t u4 = (size_t)TC4_ROWS * ((dim >> 3) + 16) * 4;
     const size_t u8 = (size_t)TC8_COLS * ((dim >> 2) + 8) * 4;
-    return 16 + (size_t)nsort * 4 * 4 + (u4 > u8 ? u4 : u8);
+    const size_t f16 = g_tc4 == 5 ? (size_t)(2 * (dim >> 3) + 16) * 16 : 0;   // fp16 hi + lo planes + ones block
+    const size_t m = u4 > u8 ? u4 : u8;
+    return 16 + (size_t)nsort * 4 * 4 + (m > f16 ? m : f16);
 }
 static inline size_t shmem_advance(int dim, int Dmax, int L, size_t qb) {
     int nsort = 2; while (nsort < Dmax && nsort < MAXD) nsort <<= 1;
@@ -1650,6 +1827,8 @@ void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
         TORCH_CHECK(codes.numel() == 0, "the Tensor Core 4-bit path does not take a sign-code filter");
         // the __dp4a scorer packs sn into 16 bits for its reduction
         TORCH_CHECK(tc4 != 3 || dim <= 4096, "set_tc4(3) (integer SynQ) supports d <= 4096");
+        // FP16 MMAs: counts stay integers below 2^24 (exact in fp32): 255 * 15 * d < 2^24 <=> d <= 4096
+        TORCH_CHECK(tc4 != 5 || dim <= 4096, "set_tc4(5) (SynQ on FP16 MMAs) supports d <= 4096");
     }
     const size_t shm = shmem_advance(dim, Dmax, L, qbytes(X)) + (tc4 ? shmem_tc4(dim, Dmax) : 0);
     TORCH_CHECK(shm <= 48u * 1024u, "advance needs ", shm, " B of shared memory; the "
@@ -2015,7 +2194,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     mod.def("init_states", &init_states, "initialise per-branch search states");
     mod.def("advance",     &advance,     "advance each branch by delta expansions");
     mod.def("rerank_fused", &rerank_fused, "dedup + narrow top-depth + fp16 rescore + top-k, one block per query");
-    mod.def("set_tc4",     &set_tc4,     "4-bit expansion on Tensor Cores: 0 off, 1 int4 MMA (native on sm_80), 2 int8 MMA (native on sm_80/90/120)");
+    mod.def("set_tc4",     &set_tc4,     "4-bit expansion on Tensor Cores: 0 off, 1 int4 MMA (native on sm_80), 2 int8 MMA (native on sm_80/90/120), 3 SynQ with __dp4a, 5 SynQ on FP16 MMAs");
     mod.def("merge_branches", &merge_branches,
             "dedup by id and take the k nearest, one block per query");
     mod.def("occupancy", &occupancy,

@@ -1,6 +1,7 @@
-"""The Index API end to end on a small clustered corpus: recall of every format
-and scoring mode, SynQ on MMAs and with __dp4a returning the same lists, L2
-corpora through the inner-product lift, and save/load.
+"""The Index API end to end on a small clustered corpus: recall of every format,
+scoring mode and claim mode, SynQ on int8 MMAs, with __dp4a and on FP16 MMAs
+returning the same lists, duplicate-free branch lists, L2 corpora through the
+inner-product lift, and save/load.
 
 Run: pytest tests/test_index.py
 """
@@ -57,6 +58,52 @@ def test_dp4a_is_bitwise_mma(ip_index):
     a, _ = index.search(Q, k=K, branches=1, queue=16, scoring="mma", rerank=0)
     b, _ = index.search(Q, k=K, branches=1, queue=16, scoring="dp4a", rerank=0)
     assert np.array_equal(a, b)
+
+
+def test_fp16mma_is_bitwise_mma(ip_index):
+    """SynQ on FP16 MMAs (fp32 accumulation of exact 2^-24 multiples) returns the
+    integer counts of the int8 MMAs."""
+    index, Q, _ = ip_index
+    a, _ = index.search(Q, k=K, branches=1, queue=16, scoring="mma", rerank=0)
+    b, _ = index.search(Q, k=K, branches=1, queue=16, scoring="fp16mma", rerank=0)
+    assert np.array_equal(a, b)
+
+
+@pytest.mark.parametrize("claim", ["evaluation", "expansion"])
+@pytest.mark.parametrize("batch", [1, 10, 500])
+def test_claim_modes(ip_index, claim, batch):
+    index, Q, truth = ip_index
+    ids = np.concatenate([index.search(Q[s:s + batch], k=K, branches=8, queue=32, stop_eps=0.1,
+                                       claim=claim)[0] for s in range(0, 100 if batch < 500 else len(Q), batch)])
+    assert recall(ids, truth[:len(ids)]) > 0.95
+    assert all(len(set(r[r >= 0])) == len(r[r >= 0]) for r in ids)
+
+
+def test_claim_auto():
+    assert swann.index.claim_mode("auto", 1) == "expansion"
+    assert swann.index.claim_mode("auto", swann.index.AUTO_EXPANSION_MAX_BATCH) == "expansion"
+    assert swann.index.claim_mode("auto", swann.index.AUTO_EXPANSION_MAX_BATCH + 1) == "evaluation"
+    assert swann.index.claim_mode("evaluation", 1) == "evaluation"
+
+
+@pytest.mark.parametrize("claim", ["evaluation", "expansion"])
+def test_branch_lists_are_duplicate_free(ip_index, claim):
+    """No branch keeps a node twice: with the visited table elided (claims at
+    evaluation) a node queued after a failed claim probe is checked against the
+    list; with claims at expansion each branch has its own visited table."""
+    index, Q, _ = ip_index
+    E = swann.engine
+    t = index.codes
+    Qt = torch.from_numpy(Q[:64]).cuda().contiguous()
+    ent = swann.seeds.select_nearest(Qt, index.pool_vectors, 16, metric=E.METRIC_IP)
+    seeds = index.pool[ent].to(torch.int32)
+    E.set_scoring("mma")
+    Qr = E.rotate_queries(index.lift_queries(Qt), t["rot"])
+    _, _, st = E.search(t["codes"], index.G, Qr, seeds, k=K, L=32, B=64, metric=E.METRIC_IP, stop_eps=-1,
+                        shared_cache=True, shared_bound=True, exclusive=True, elide_visited=True,
+                        deg=index.deg, xscale=t["scale"], xbits=4, claim=claim)
+    ids = st.ids.cpu().numpy().reshape(-1, st.ids.shape[-1])
+    assert all(len(set(r[r >= 0])) == len(r[r >= 0]) for r in ids)
 
 
 def test_l2_corpus():

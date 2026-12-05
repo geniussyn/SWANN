@@ -44,7 +44,17 @@ class SearchConfig:
               64 or 128 in the paper). 0 returns the 4-bit distances' order.
     scoring   4-bit format: "mma" (SynQ on int8 Tensor Cores, the default),
               "dp4a" (the same integer score on CUDA cores), "float" (codes
-              unpacked to floats on CUDA cores), "int4" (int4 MMAs, sm_80-sm_90).
+              unpacked to floats on CUDA cores), "int4" (int4 MMAs, sm_80-sm_90),
+              "fp16mma" (the same integer score on FP16 Tensor Core MMAs).
+    claim     when a branch claims a node in the query's shared table:
+              "evaluation" (when it starts to evaluate it: evaluations are
+              shared, the table is probed once per neighbour), "expansion"
+              (when it selects it for expansion: one lookup per expansion,
+              evaluations not shared), or "auto" (default): "expansion" for a
+              search call of at most AUTO_EXPANSION_MAX_BATCH queries and
+              "evaluation" for larger batches. This is the paper's choice:
+              claims at expansion are faster at batches of 1 and 10 (Table 4),
+              claims at evaluation on the whole query set (Figure 5, Table 2).
     format    "4bit" (default), or "fp16" / "fp32" vectors with exact distances
               on CUDA cores (the paper's fp16 and fp32 variants).
     """
@@ -55,6 +65,20 @@ class SearchConfig:
     rerank: int = 32
     scoring: str = "mma"
     format: str = "4bit"
+    claim: str = "auto"
+
+
+AUTO_EXPANSION_MAX_BATCH = 10     # claim="auto": batches up to this size claim at expansion
+CLAIMS = ("auto", "evaluation", "expansion")
+
+
+def claim_mode(claim: str, batch: int) -> str:
+    """The claim mode a search of `batch` queries uses (resolves "auto")."""
+    if claim not in CLAIMS:
+        raise ValueError(f"claim must be one of {CLAIMS}")
+    if claim == "auto":
+        return "expansion" if batch <= AUTO_EXPANSION_MAX_BATCH else "evaluation"
+    return claim
 
 
 def _cuda(a, dtype=torch.float32) -> torch.Tensor:
@@ -190,8 +214,11 @@ class Index:
             Q = _normalise(Q)
         if cfg.format == "4bit":
             E.set_scoring(cfg.scoring)
-        # bound the per-query visited tables of a batch (V = 1 keeps a private one)
-        H = 1 if cfg.branches > 1 else E.visited_size(cfg.budget, self.G.shape[1])
+        cfg = replace(cfg, claim=claim_mode(cfg.claim, Q.shape[0]))
+        # bound the per-query visited tables of a batch (V = 1 and claims at
+        # expansion keep a private one per branch)
+        shared = cfg.branches > 1 and cfg.claim == "evaluation"
+        H = 1 if shared else E.visited_size(cfg.budget, self.G.shape[1])
         step = max(1, min(65535, int(8e9 // (cfg.branches * H * 4))))
         outs = [self._search(Q[s:s + step], k, cfg) for s in range(0, Q.shape[0], step)]
         ids = torch.cat([o[0] for o in outs]); dist = torch.cat([o[1] for o in outs])
@@ -201,7 +228,8 @@ class Index:
         ent = S.select_nearest(Q, self.pool_vectors, cfg.branches, metric=self._m)
         seeds = self.pool[ent].to(torch.int32)
         common = dict(k=k, L=cfg.queue, B=cfg.budget, stop_eps=cfg.stop_eps, deg=self.deg,
-                      shared_cache=True, shared_bound=True, exclusive=True, elide_visited=True)
+                      shared_cache=True, shared_bound=True, exclusive=True, elide_visited=True,
+                      claim=cfg.claim)
         if cfg.format != "4bit":
             X = self.X32 if cfg.format == "fp32" else self.X16
             ids, dist, _ = E.search(X, self.G, Q, seeds, metric=self._m, **common)
