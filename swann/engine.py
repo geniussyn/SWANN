@@ -662,8 +662,11 @@ def rerank(state: SearchState, Xf, Qv, k=10, depth=32, metric=METRIC_IP,
         e = min(s + chunk, ids.shape[0])
         I, D = ids[s:e].long(), dist[s:e]
         ok = I >= 0
-        # one node can sit in several branches; keep its first slot only
-        srt, order = torch.sort(I, dim=1)
+        # one node can sit in several branches, and in the 4-bit Tensor Core path with
+        # two scores (its seed score in the branch it seeded, SynQ elsewhere): keep the
+        # copy with the smallest score, as the fused kernel does
+        srt, order = torch.sort(_id_dist_key(I, D), dim=1)
+        srt = srt >> 32
         dup = torch.zeros_like(srt, dtype=torch.bool)
         dup[:, 1:] = srt[:, 1:] == srt[:, :-1]
         bad = torch.zeros_like(dup)
@@ -690,6 +693,14 @@ def rerank(state: SearchState, Xf, Qv, k=10, depth=32, metric=METRIC_IP,
         out[s:e, : got.shape[1]] = got.to(torch.int32)
         del V, dd
     return out
+
+
+def _id_dist_key(I: torch.Tensor, D: torch.Tensor) -> torch.Tensor:
+    """int64 sort key (id, distance): id in the high word, the float's bits mapped to an
+    order-preserving unsigned value in the low word (the fused kernels' fkey)."""
+    u = D.float().contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    u = torch.where(u >= 0x80000000, u ^ 0xFFFFFFFF, u | 0x80000000)
+    return (I.to(torch.int64) << 32) | u
 
 
 def branch_topk(state: SearchState, k: int):
@@ -741,8 +752,10 @@ def _merge_branches_tensor(ids: torch.Tensor, dist: torch.Tensor, k: int):
     flat_d = dist.reshape(Q, -1).clone()
     flat_d[flat_i < 0] = float("inf")
 
-    # (distance, id) order, then drop the second and later copies of an id.
-    order = torch.argsort(flat_i, dim=1, stable=True)
+    # (id, distance) order, then drop the second and later copies of an id: each id
+    # keeps its smallest distance (copies differ in the 4-bit Tensor Core path, where a
+    # seed carries its seed score in one branch and its SynQ score in another).
+    order = torch.argsort(_id_dist_key(flat_i, flat_d), dim=1)
     sd = torch.gather(flat_d, 1, order)
     si = torch.gather(flat_i, 1, order)
     dup = torch.zeros_like(si, dtype=torch.bool)

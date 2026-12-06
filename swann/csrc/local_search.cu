@@ -1948,9 +1948,12 @@ void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
 // batch one cost a fifth of the whole search, because each is a launch over a
 // few hundred elements. One block per query does it in one.
 //
-// Duplicates arise because branches share a distance table: a node two branches
-// both hold was scored once, so its copies carry the same distance, and
-// dropping all but one of them is a dedup and not a choice.
+// Duplicates arise because several branches can hold one node (claims at
+// expansion, "share" and "none" never stop it; claims at evaluation only after a
+// lost seed-registration race or a failed probe). Its copies carry the same
+// distance except in the 4-bit Tensor Core path, where a seed holds its seed score
+// (float unpack, fp16 query copy) in the branch it seeded and the SynQ score
+// elsewhere; the merge keeps the smallest.
 
 
 // ---------------------------------------------------------------------------
@@ -2136,12 +2139,18 @@ __global__ void merge_branches_kernel(
         }
     }
 
-    // a run of equal ids is now contiguous; keep its first element only
+    // Keep the first copy of each id in (distance, id) order, i.e. its smallest
+    // distance. Copies of an id are adjacent only when they carry the same
+    // distance; in the 4-bit Tensor Core path a seed node can carry its seed score
+    // in one branch and its SynQ score in another, so an id is checked against
+    // everything already emitted (at most k entries), not just its predecessor.
     if (threadIdx.x == 0) {
         int w = 0;
         for (int i = 0; i < n && w < k; ++i) {
             if (si[i] == INT_MAX) break;               // nothing valid left
-            if (i > 0 && si[i] == si[i - 1]) continue; // a copy of the previous
+            bool seen = false;
+            for (int o = 0; o < w; ++o) if (out_ids[q * k + o] == si[i]) { seen = true; break; }
+            if (seen) continue;                        // a copy of an emitted id
             out_ids[q * k + w] = si[i];
             out_dist[q * k + w] = sd[i];
             ++w;
