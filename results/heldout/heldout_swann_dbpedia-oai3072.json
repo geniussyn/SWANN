@@ -1,0 +1,342 @@
+{
+ "corpus": "dbpedia-oai3072",
+ "method": "swann",
+ "protocol": "rev15 E3 part 1 (review item 2): held-out evaluation at batch 1 and 10 (targets 0.95 / 0.99): select the setting on\none half of the queries with the Table-4 protocol, report recall and p50 / p95 / p99 on the OTHER half, both\ndirections. Halves = splithalf_r2.py's (random permutation, seed 0, cut in two).\n  swann  engine /root/SWANN-claimx, claims at expansion (Table 4), candidate grid = lowb_final.py's (claim4/<c>_lowb.json:\n         claimexp rows with V > 1, the shared V = 1 rows, L >= 10); per-query recall of each candidate from one\n         whole-set run (whole_stats)\n  cagra  cuVS CAGRA fp16 on G_cagra64 through the C++ API only (csrc/cagra_lat2.cu, reused handle on a dedicated\n         stream, 1 GiB pooled workspace, preallocated outputs, no sync inside the call), candidate grid =\n         lowb_cagra16_<c>.json table (Table 4's CAGRA grid); per-query recall from one whole-set C++ call per setting\nSelection: rev15_lib.tune_one (lowb_final.py's steps) with each candidate's selection-half recall; evaluation:\nthe winner on the other half (latlib host + event passes, --lat-nq queries of that half cycled).\nusage: python3 heldout_t4.py --method swann|cagra --data DIR --out results_clean/rev15/heldout_<m>_<c>.json\n",
+ "engine": "/root/SWANN-claimx (claims at expansion)",
+ "nq": 400,
+ "halves": {
+  "A": 200,
+  "B": 200
+ },
+ "n_cands": 531,
+ "rows": [
+  {
+   "select_half": "A",
+   "eval_half": "B",
+   "batch": 1,
+   "target": 0.95,
+   "n_cands": 531,
+   "n_probed": 531,
+   "setting": {
+    "V": 2,
+    "L": 10,
+    "eps": -1,
+    "B": 64,
+    "depth": 32
+   },
+   "sel_recall_half": 0.96,
+   "sel_recall_timed": 0.9594000000000001,
+   "sel_host_best": {
+    "p50": 0.27366308495402336,
+    "p95": 0.320285081397742,
+    "p99": 0.3433611639775335,
+    "mean": 0.27782764937728643,
+    "n": 500
+   },
+   "eval_recall_half": 0.9490000000000001,
+   "eval_recall_timed": 0.9514000000000001,
+   "eval_host_best": {
+    "p50": 0.27405843138694763,
+    "p95": 0.31271405750885606,
+    "p99": 0.36859662737697363,
+    "mean": 0.2784372931346297,
+    "n": 500
+   },
+   "eval_ev_best": {
+    "p50": 0.2711679935455322,
+    "p95": 0.3088992044329643,
+    "p99": 0.3662079870700836,
+    "mean": 0.2751642242372036,
+    "n": 500
+   },
+   "full_recall": 0.9545
+  },
+  {
+   "select_half": "A",
+   "eval_half": "B",
+   "batch": 1,
+   "target": 0.99,
+   "n_cands": 495,
+   "n_probed": 470,
+   "setting": {
+    "V": 23,
+    "L": 10,
+    "eps": 0,
+    "B": 64,
+    "depth": 32
+   },
+   "sel_recall_half": 0.9925,
+   "sel_recall_timed": 0.991,
+   "sel_host_best": {
+    "p50": 0.27891050558537245,
+    "p95": 0.294980953913182,
+    "p99": 0.31083433423191303,
+    "mean": 0.2798969582654536,
+    "n": 500
+   },
+   "eval_recall_half": 0.985,
+   "eval_recall_timed": 0.985,
+   "eval_host_best": {
+    "p50": 0.2800419460982084,
+    "p95": 0.3004105994477868,
+    "p99": 0.313220031093806,
+    "mean": 0.28146640956401825,
+    "n": 500
+   },
+   "eval_ev_best": {
+    "p50": 0.27537599205970764,
+    "p95": 0.29645119309425355,
+    "p99": 0.30990718990564337,
+    "mean": 0.27846771240234375,
+    "n": 500
+   },
+   "full_recall": 0.98875
+  },
+  {
+   "select_half": "A",
+   "eval_half": "B",
+   "batch": 10,
+   "target": 0.95,
+   "n_cands": 531,
+   "n_probed": 531,
+   "setting": {
+    "V": 8,
+    "L": 10,
+    "eps": 0,
+    "B": 64,
+    "depth": 32
+   },
+   "sel_recall_half": 0.977,
+   "sel_recall_timed": 0.9815999999999999,
+   "sel_host_best": {
+    "p50": 0.3089545061811805,
+    "p95": 0.35391326528042555,
+    "p99": 0.35653245402500033,
+    "mean": 0.31408723909407854,
+    "n": 50
+   },
+   "eval_recall_half": 0.9740000000000001,
+   "eval_recall_timed": 0.9746000000000001,
+   "eval_host_best": {
+    "p50": 0.3203719388693571,
+    "p95": 0.368409208022058,
+    "p99": 0.37510375026613474,
+    "mean": 0.32656265888363123,
+    "n": 50
+   },
+   "eval_ev_best": {
+    "p50": 0.3201120048761368,
+    "p95": 0.3670400083065033,
+    "p99": 0.37676576405763623,
+    "mean": 0.324114562869072,
+    "n": 50
+   },
+   "full_recall": 0.9755000000000001
+  },
+  {
+   "select_half": "A",
+   "eval_half": "B",
+   "batch": 10,
+   "target": 0.99,
+   "n_cands": 495,
+   "n_probed": 470,
+   "setting": {
+    "V": 16,
+    "L": 12,
+    "eps": 0,
+    "B": 64,
+    "depth": 32
+   },
+   "sel_recall_half": 0.9934999999999999,
+   "sel_recall_timed": 0.993,
+   "sel_host_best": {
+    "p50": 0.3263100516051054,
+    "p95": 0.36485192831605673,
+    "p99": 0.3755186684429645,
+    "mean": 0.32777239568531513,
+    "n": 50
+   },
+   "eval_recall_half": 0.9875,
+   "eval_recall_timed": 0.9864,
+   "eval_host_best": {
+    "p50": 0.3323295386508107,
+    "p95": 0.4056527395732701,
+    "p99": 0.4129115166142583,
+    "mean": 0.33947807271033525,
+    "n": 50
+   },
+   "eval_ev_best": {
+    "p50": 0.3293280005455017,
+    "p95": 0.4043696030974388,
+    "p99": 0.4100028908252716,
+    "mean": 0.3356921601295471,
+    "n": 50
+   },
+   "full_recall": 0.9905000000000002
+  },
+  {
+   "select_half": "B",
+   "eval_half": "A",
+   "batch": 1,
+   "target": 0.95,
+   "n_cands": 531,
+   "n_probed": 524,
+   "setting": {
+    "V": 4,
+    "L": 10,
+    "eps": 0.1,
+    "B": 64,
+    "depth": 32
+   },
+   "sel_recall_half": 0.9690000000000001,
+   "sel_recall_timed": 0.9716,
+   "sel_host_best": {
+    "p50": 0.27433910872787237,
+    "p95": 0.32896947814151645,
+    "p99": 0.3506498062051832,
+    "mean": 0.28064287221059203,
+    "n": 500
+   },
+   "eval_recall_half": 0.981,
+   "eval_recall_timed": 0.983,
+   "eval_host_best": {
+    "p50": 0.275640981271863,
+    "p95": 0.3219864214770496,
+    "p99": 0.3467940050177276,
+    "mean": 0.2791432221420109,
+    "n": 500
+   },
+   "eval_ev_best": {
+    "p50": 0.27297601103782654,
+    "p95": 0.32007680088281626,
+    "p99": 0.3425606334209442,
+    "mean": 0.2763098240494728,
+    "n": 500
+   },
+   "full_recall": 0.975
+  },
+  {
+   "select_half": "B",
+   "eval_half": "A",
+   "batch": 1,
+   "target": 0.99,
+   "n_cands": 495,
+   "n_probed": 427,
+   "setting": {
+    "V": 23,
+    "L": 10,
+    "eps": 0.05,
+    "B": 64,
+    "depth": 32
+   },
+   "sel_recall_half": 0.993,
+   "sel_recall_timed": 0.994,
+   "sel_host_best": {
+    "p50": 0.2891708863899112,
+    "p95": 0.3153906785883009,
+    "p99": 0.33465508604422206,
+    "mean": 0.29166332678869367,
+    "n": 500
+   },
+   "eval_recall_half": 0.9969999999999999,
+   "eval_recall_timed": 0.9977999999999999,
+   "eval_host_best": {
+    "p50": 0.2884696004912257,
+    "p95": 0.3156184684485197,
+    "p99": 0.3358344547450542,
+    "mean": 0.29025477869436145,
+    "n": 500
+   },
+   "eval_ev_best": {
+    "p50": 0.28518399596214294,
+    "p95": 0.3099584117531776,
+    "p99": 0.33613151639699934,
+    "mean": 0.2868567039966583,
+    "n": 500
+   },
+   "full_recall": 0.995
+  },
+  {
+   "select_half": "B",
+   "eval_half": "A",
+   "batch": 10,
+   "target": 0.95,
+   "n_cands": 531,
+   "n_probed": 524,
+   "setting": {
+    "V": 8,
+    "L": 10,
+    "eps": 0,
+    "B": 64,
+    "depth": 32
+   },
+   "sel_recall_half": 0.9740000000000001,
+   "sel_recall_timed": 0.9754,
+   "sel_host_best": {
+    "p50": 0.31913944985717535,
+    "p95": 0.36808702861890197,
+    "p99": 0.3732714173384011,
+    "mean": 0.3244068566709757,
+    "n": 50
+   },
+   "eval_recall_half": 0.977,
+   "eval_recall_timed": 0.9796,
+   "eval_host_best": {
+    "p50": 0.31122344080358744,
+    "p95": 0.3411735873669386,
+    "p99": 0.35686357878148556,
+    "mean": 0.3135598311200738,
+    "n": 50
+   },
+   "eval_ev_best": {
+    "p50": 0.31276801228523254,
+    "p95": 0.3440656080842018,
+    "p99": 0.35696415483951566,
+    "mean": 0.31383744001388547,
+    "n": 50
+   },
+   "full_recall": 0.9755000000000001
+  },
+  {
+   "select_half": "B",
+   "eval_half": "A",
+   "batch": 10,
+   "target": 0.99,
+   "n_cands": 495,
+   "n_probed": 427,
+   "setting": {
+    "V": 16,
+    "L": 10,
+    "eps": 0.05,
+    "B": 64,
+    "depth": 32
+   },
+   "sel_recall_half": 0.991,
+   "sel_recall_timed": 0.991,
+   "sel_host_best": {
+    "p50": 0.36684004589915276,
+    "p95": 0.41972448816522956,
+    "p99": 0.42083478067070246,
+    "mean": 0.3693135781213641,
+    "n": 50
+   },
+   "eval_recall_half": 0.998,
+   "eval_recall_timed": 0.9962000000000001,
+   "eval_host_best": {
+    "p50": 0.3623084630817175,
+    "p95": 0.4210054292343557,
+    "p99": 0.44692450668662786,
+    "mean": 0.3639810439199209,
+    "n": 50
+   },
+   "eval_ev_best": {
+    "p50": 0.35950399935245514,
+    "p95": 0.41701279729604723,
+    "p99": 0.4424988776445389,
+    "mean": 0.36173120200634,
+    "n": 50
+   },
+   "full_recall": 0.9945
+  }
+ ]
+}

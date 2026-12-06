@@ -1,0 +1,344 @@
+{
+ "corpus": "msmarco-oai3072",
+ "method": "cagra",
+ "protocol": "rev15 E3 part 1 (review item 2): held-out evaluation at batch 1 and 10 (targets 0.95 / 0.99): select the setting on\none half of the queries with the Table-4 protocol, report recall and p50 / p95 / p99 on the OTHER half, both\ndirections. Halves = splithalf_r2.py's (random permutation, seed 0, cut in two).\n  swann  engine /root/SWANN-claimx, claims at expansion (Table 4), candidate grid = lowb_final.py's (claim4/<c>_lowb.json:\n         claimexp rows with V > 1, the shared V = 1 rows, L >= 10); per-query recall of each candidate from one\n         whole-set run (whole_stats)\n  cagra  cuVS CAGRA fp16 on G_cagra64 through the C++ API only (csrc/cagra_lat2.cu, reused handle on a dedicated\n         stream, 1 GiB pooled workspace, preallocated outputs, no sync inside the call), candidate grid =\n         lowb_cagra16_<c>.json table (Table 4's CAGRA grid); per-query recall from one whole-set C++ call per setting\n         (on a separate handle with an 8 GiB workspace pool; the timed handle has Table 4's 1 GiB pool)\nSelection: rev15_lib.tune_one (lowb_final.py's steps) with each candidate's selection-half recall; evaluation:\nthe winner on the other half (latlib host + event passes, --lat-nq queries of that half cycled).\nusage: python3 heldout_t4.py --method swann|cagra --data DIR --out results_clean/rev15/heldout_<m>_<c>.json\n",
+ "api": "cuVS C++ (libcuvs 26.10) via scripts_clean/csrc/cagra_lat2.cu",
+ "graph": "G_cagra64.npy",
+ "fp16": true,
+ "nq": 6980,
+ "halves": {
+  "A": 3490,
+  "B": 3490
+ },
+ "n_cands": 209,
+ "rows": [
+  {
+   "select_half": "A",
+   "eval_half": "B",
+   "batch": 1,
+   "target": 0.95,
+   "n_cands": 209,
+   "n_probed": 208,
+   "setting": {
+    "algo": "single_cta",
+    "itopk": 32,
+    "width": 2,
+    "team": 0,
+    "maxit": 0
+   },
+   "sel_recall_half": 0.9667335243553009,
+   "sel_recall_timed": 0.9568,
+   "sel_host_best": {
+    "p50": 0.3429345088079572,
+    "p95": 0.3635780536569655,
+    "p99": 0.3674140479415655,
+    "mean": 0.34081011870875955,
+    "n": 500
+   },
+   "eval_recall_half": 0.9669914040114613,
+   "eval_recall_timed": 0.9588,
+   "eval_host_best": {
+    "p50": 0.342834391631186,
+    "p95": 0.3636366222053766,
+    "p99": 0.36827176343649626,
+    "mean": 0.34078754484653473,
+    "n": 500
+   },
+   "eval_ev_best": {
+    "p50": 0.33873599767684937,
+    "p95": 0.35926398634910583,
+    "p99": 0.3634755307435989,
+    "mean": 0.33644921565055846,
+    "n": 500
+   },
+   "full_recall": 0.9668624641833812
+  },
+  {
+   "select_half": "A",
+   "eval_half": "B",
+   "batch": 1,
+   "target": 0.99,
+   "n_cands": 189,
+   "n_probed": 136,
+   "setting": {
+    "algo": "multi_cta",
+    "itopk": 256,
+    "width": 8,
+    "team": 16,
+    "maxit": 0
+   },
+   "sel_recall_half": 0.9934383954154729,
+   "sel_recall_timed": 0.9917999999999999,
+   "sel_host_best": {
+    "p50": 0.5774849560111761,
+    "p95": 0.588338531088084,
+    "p99": 0.5973787838593125,
+    "mean": 0.5911391526460648,
+    "n": 500
+   },
+   "eval_recall_half": 0.9940401146131804,
+   "eval_recall_timed": 0.9954000000000001,
+   "eval_host_best": {
+    "p50": 0.5782960215583444,
+    "p95": 0.589602580294013,
+    "p99": 0.5933899083174765,
+    "mean": 0.5778733240440488,
+    "n": 500
+   },
+   "eval_ev_best": {
+    "p50": 0.5733759999275208,
+    "p95": 0.5852271854877472,
+    "p99": 0.5900294470787049,
+    "mean": 0.5734090880155563,
+    "n": 500
+   },
+   "full_recall": 0.9937392550143267
+  },
+  {
+   "select_half": "A",
+   "eval_half": "B",
+   "batch": 10,
+   "target": 0.95,
+   "n_cands": 209,
+   "n_probed": 208,
+   "setting": {
+    "algo": "single_cta",
+    "itopk": 32,
+    "width": 2,
+    "team": 0,
+    "maxit": 0
+   },
+   "sel_recall_half": 0.9667335243553009,
+   "sel_recall_timed": 0.9568,
+   "sel_host_best": {
+    "p50": 0.3703900147229433,
+    "p95": 0.3799046273343265,
+    "p99": 0.38059769198298454,
+    "mean": 0.36922435741871595,
+    "n": 50
+   },
+   "eval_recall_half": 0.9669914040114613,
+   "eval_recall_timed": 0.9588,
+   "eval_host_best": {
+    "p50": 0.36957894917577505,
+    "p95": 0.37984108785167336,
+    "p99": 0.38394364761188626,
+    "mean": 0.3695497428998351,
+    "n": 50
+   },
+   "eval_ev_best": {
+    "p50": 0.36422398686408997,
+    "p95": 0.374456000328064,
+    "p99": 0.37864736348390576,
+    "mean": 0.364871039390564,
+    "n": 50
+   },
+   "full_recall": 0.9668624641833812
+  },
+  {
+   "select_half": "A",
+   "eval_half": "B",
+   "batch": 10,
+   "target": 0.99,
+   "n_cands": 189,
+   "n_probed": 136,
+   "setting": {
+    "algo": "multi_cta",
+    "itopk": 128,
+    "width": 8,
+    "team": 16,
+    "maxit": 0
+   },
+   "sel_recall_half": 0.9936103151862463,
+   "sel_recall_timed": 0.9915999999999999,
+   "sel_host_best": {
+    "p50": 0.7317820563912392,
+    "p95": 0.7742223329842091,
+    "p99": 0.7822333369404078,
+    "mean": 0.7349643530324101,
+    "n": 50
+   },
+   "eval_recall_half": 0.9938681948424068,
+   "eval_recall_timed": 0.9952,
+   "eval_host_best": {
+    "p50": 0.7326179184019566,
+    "p95": 0.7710883859544992,
+    "p99": 0.7874541985802352,
+    "mean": 0.7367101218551397,
+    "n": 50
+   },
+   "eval_ev_best": {
+    "p50": 0.7291519939899445,
+    "p95": 0.7693312019109726,
+    "p99": 0.7814713495969773,
+    "mean": 0.7333164823055267,
+    "n": 50
+   },
+   "full_recall": 0.9937392550143266
+  },
+  {
+   "select_half": "B",
+   "eval_half": "A",
+   "batch": 1,
+   "target": 0.95,
+   "n_cands": 209,
+   "n_probed": 208,
+   "setting": {
+    "algo": "single_cta",
+    "itopk": 32,
+    "width": 2,
+    "team": 0,
+    "maxit": 0
+   },
+   "sel_recall_half": 0.9669914040114613,
+   "sel_recall_timed": 0.9588,
+   "sel_host_best": {
+    "p50": 0.3425291506573558,
+    "p95": 0.36364641273394227,
+    "p99": 0.36803489085286856,
+    "mean": 0.3407811592333019,
+    "n": 500
+   },
+   "eval_recall_half": 0.9667335243553009,
+   "eval_recall_timed": 0.9568,
+   "eval_host_best": {
+    "p50": 0.3432249650359154,
+    "p95": 0.3640125156380236,
+    "p99": 0.3679721150547266,
+    "mean": 0.34087570989504457,
+    "n": 500
+   },
+   "eval_ev_best": {
+    "p50": 0.3383359909057617,
+    "p95": 0.3593280017375946,
+    "p99": 0.3633932754397392,
+    "mean": 0.3362292481660843,
+    "n": 500
+   },
+   "full_recall": 0.9668624641833812
+  },
+  {
+   "select_half": "B",
+   "eval_half": "A",
+   "batch": 1,
+   "target": 0.99,
+   "n_cands": 189,
+   "n_probed": 136,
+   "setting": {
+    "algo": "multi_cta",
+    "itopk": 256,
+    "width": 2,
+    "team": 16,
+    "maxit": 0
+   },
+   "sel_recall_half": 0.9940687679083093,
+   "sel_recall_timed": 0.9947999999999999,
+   "sel_host_best": {
+    "p50": 0.5771096330136061,
+    "p95": 0.5886710481718183,
+    "p99": 0.5924991704523563,
+    "mean": 0.5766894295811653,
+    "n": 500
+   },
+   "eval_recall_half": 0.9937822349570201,
+   "eval_recall_timed": 0.9917999999999999,
+   "eval_host_best": {
+    "p50": 0.5775450263172388,
+    "p95": 0.5892510176636279,
+    "p99": 0.5931649846024811,
+    "mean": 0.5774021400138736,
+    "n": 500
+   },
+   "eval_ev_best": {
+    "p50": 0.5727519989013672,
+    "p95": 0.5844239741563797,
+    "p99": 0.5892857694625855,
+    "mean": 0.5725552648305893,
+    "n": 500
+   },
+   "full_recall": 0.9939255014326648
+  },
+  {
+   "select_half": "B",
+   "eval_half": "A",
+   "batch": 10,
+   "target": 0.95,
+   "n_cands": 209,
+   "n_probed": 208,
+   "setting": {
+    "algo": "single_cta",
+    "itopk": 32,
+    "width": 2,
+    "team": 0,
+    "maxit": 0
+   },
+   "sel_recall_half": 0.9669914040114613,
+   "sel_recall_timed": 0.9588,
+   "sel_host_best": {
+    "p50": 0.3680814988911152,
+    "p95": 0.37775953533127904,
+    "p99": 0.38233901374042034,
+    "mean": 0.36822255700826645,
+    "n": 50
+   },
+   "eval_recall_half": 0.9667335243553009,
+   "eval_recall_timed": 0.9568,
+   "eval_host_best": {
+    "p50": 0.3690930316224694,
+    "p95": 0.3789620357565582,
+    "p99": 0.3797606681473553,
+    "mean": 0.36816522013396025,
+    "n": 50
+   },
+   "eval_ev_best": {
+    "p50": 0.36478400230407715,
+    "p95": 0.37370241433382034,
+    "p99": 0.3755225509405136,
+    "mean": 0.3637996804714203,
+    "n": 50
+   },
+   "full_recall": 0.9668624641833812
+  },
+  {
+   "select_half": "B",
+   "eval_half": "A",
+   "batch": 10,
+   "target": 0.99,
+   "n_cands": 189,
+   "n_probed": 136,
+   "setting": {
+    "algo": "multi_cta",
+    "itopk": 32,
+    "width": 8,
+    "team": 16,
+    "maxit": 0
+   },
+   "sel_recall_half": 0.9940401146131804,
+   "sel_recall_timed": 0.9952000000000001,
+   "sel_host_best": {
+    "p50": 0.7319321157410741,
+    "p95": 0.7713051862083375,
+    "p99": 0.7758706738241017,
+    "mean": 0.735949776135385,
+    "n": 50
+   },
+   "eval_recall_half": 0.9934670487106017,
+   "eval_recall_timed": 0.9912,
+   "eval_host_best": {
+    "p50": 0.7321024313569069,
+    "p95": 0.7790360599756241,
+    "p99": 0.78628103248775,
+    "mean": 0.735945850610733,
+    "n": 50
+   },
+   "eval_ev_best": {
+    "p50": 0.7272480130195618,
+    "p95": 0.769201585650444,
+    "p99": 0.7798573023080826,
+    "mean": 0.7318655979633332,
+    "n": 50
+   },
+   "full_recall": 0.9937535816618911
+  }
+ ]
+}
