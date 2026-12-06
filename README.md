@@ -1,7 +1,7 @@
-# SWANN: Intra-Query Parallelism for GPU Graph ANN Search with Tensor Cores
+# SWANN: Orchestrating Graph ANN Search for GPU Tensor Cores
 
-This repository contains the code of the PVLDB paper *Intra-Query Parallelism
-for GPU Graph ANN Search with Tensor Cores*.
+This repository contains the code of the PVLDB paper *Orchestrating Graph ANN Search
+for GPU Tensor Cores*.
 
 GPU graph searches run each query as one chain of dependent expansions on one
 thread block, so at small batches most of the GPU sits idle while the hardest
@@ -360,7 +360,7 @@ If you use this code, please cite our paper:
 
 ```bibtex
 @article{swann,
-  title   = {Intra-Query Parallelism for {GPU} Graph {ANN} Search with Tensor Cores},
+  title   = {Orchestrating Graph {ANN} Search for {GPU} Tensor Cores},
   author  = {Anonymous},
   journal = {Proceedings of the VLDB Endowment},
   year    = {2026}
