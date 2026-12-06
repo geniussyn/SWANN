@@ -636,8 +636,15 @@ def test_rotation_is_a_change_of_basis_only():
     P1, s1, rot = engine.pack_narrow(Xg, 4, clip=2.5)
     assert torch.allclose(rot.T @ rot, torch.eye(64, device=rot.device), atol=1e-5), \
         "the rotation is not orthogonal"
-    before, after = Qg @ Xg.T, engine.rotate_queries(Qg, rot) @ (Xg @ rot).T
+    before = Qg @ Xg.T
+    after = (Qg @ rot) @ (Xg @ rot).T                       # the change of basis itself, in fp32
     assert torch.allclose(before, after, atol=1e-4), "the rotation moved the score"
+    # rotate_queries is a TF32 GEMM by design (its docstring: the rotated query is quantised to
+    # 12 bits right after, so TF32's 10-bit mantissa changes nothing beyond that). Its error is
+    # therefore bounded by TF32 rounding of the inputs, ~2^-11 of |q| |x| per score, not by 1e-4.
+    tf = engine.rotate_queries(Qg, rot) @ (Xg @ rot).T
+    bound = 2.0 ** -9 * Qg.norm(dim=1, keepdim=True) * Xg.norm(dim=1).view(1, -1)
+    assert bool(((before - tf).abs() <= bound).all()), "rotate_queries moved the score beyond TF32 rounding"
     P2, s2, rot2 = engine.pack_narrow(Xg, 4, clip=2.5)
     assert torch.equal(rot, rot2), "the default rotation is not reproducible"
     assert torch.equal(P1, P2) and torch.equal(s1, s2), "packing is not reproducible"

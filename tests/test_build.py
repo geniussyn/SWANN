@@ -158,15 +158,57 @@ def test_torch_engine_matches_cuda():
     assert same / max(1, int((b >= 0).sum())) > 0.97
 
 
+def _ladder_fp16_offsets(X, cand, du, deg, metric, ladder=B.LADDER):
+    """The ladder rule with the kernel's arithmetic: offsets (v - u) rounded to fp16, then
+    an fp32-accumulated Gram (the WMMA path), keep order = admission order."""
+    n, P = cand.shape
+    scale = 0.5 if metric == "ip" else 1.0
+    Xe = X.half().float()
+    out = torch.full((n, deg), -1, dtype=torch.int32, device=X.device)
+    for s in range(0, n, 512):
+        e = min(s + 512, n)
+        c, d = cand[s:e], du[s:e].float()
+        valid = c >= 0
+        V = (Xe[c.clamp(min=0).long()] - Xe[s:e].unsqueeze(1)).half().float()
+        Gm = torch.bmm(V, V.transpose(1, 2))
+        dg = torch.diagonal(Gm, dim1=1, dim2=2)
+        pair = (dg.unsqueeze(2) + dg.unsqueeze(1) - 2.0 * Gm).clamp(min=0) * scale
+        kept = torch.zeros_like(valid)
+        rank = torch.full(c.shape, 1 << 20, dtype=torch.long, device=X.device)
+        nk = torch.zeros(e - s, dtype=torch.long, device=X.device)
+        for a in ladder:
+            for i in range(P):
+                viol = (kept & (a * pair[:, :, i] <= d[:, i:i + 1])).any(1)
+                take = (nk < deg) & valid[:, i] & ~kept[:, i] & ~viol
+                rank[:, i] = torch.where(take, nk, rank[:, i])
+                kept[:, i] |= take
+                nk += take.long()
+        o = torch.argsort(rank, dim=1, stable=True)[:, :deg]
+        out[s:e] = torch.where(torch.gather(kept, 1, o), torch.gather(c, 1, o),
+                               torch.full_like(o, -1, dtype=c.dtype)).to(torch.int32)
+    return out
+
+
 @needs_sm80
 def test_ladder_kernel_matches_torch():
+    """The kernel rounds each candidate offset (v - u) to fp16 before its Tensor Core Gram
+    (see build_prune.cu); the torch path forms the offsets in fp32. Near-tie decisions
+    therefore differ, and one differing admission shifts the rest of the row, so whole
+    rows agree only ~94% between the two although ~99.9% of the edges are shared. The
+    kernel is checked row for row against the same rule with its own arithmetic, and edge
+    for edge against the fp32 torch path."""
     n, d, metric = 4000, 96, "ip"
     X = synthetic(n, d, metric)
     cand, cdist = B.exact_candidates(X, 128, metric)
     Fk = B.ladder_prune(B._half_rows(X), cand, cdist, 48, metric=metric, cuda=True)
+    Fe = _ladder_fp16_offsets(X, cand, cdist, 48, metric)
+    agree = (Fk == Fe).all(1).float().mean().item()
+    assert agree > 0.995, agree
     Ft = B.ladder_prune(X.half().float(), cand, cdist, 48, metric=metric, cuda=False)
-    agree = (Fk == Ft).all(1).float().mean().item()
-    assert agree > 0.97, agree
+    a, b = Fk.long(), Ft.long()
+    same = ((a[:, :, None] == b[:, None, :]) & (a[:, :, None] >= 0)).any(2).sum().item()
+    edges = same / max(1, int((b >= 0).sum()))
+    assert edges > 0.995, edges
 
 
 @needs_sm80
