@@ -43,16 +43,31 @@ class Output:
             print("wrote", self.path, flush=True)
 
 
+def mode_label(claim, bound=True):
+    """The mode name of a coordination variant: the claim mode, "|tauoff" without the bound."""
+    return claim if bound else f"{claim}|tauoff"
+
+
+def variant(mode):
+    """(claim, bound) of a mode name (inverse of mode_label; "V1" -> evaluation, bound on)."""
+    if mode == "V1":
+        return "evaluation", True
+    claim, _, tau = mode.partition("|")
+    return claim, tau != "tauoff"
+
+
 def load_grid(paths, modes):
     """Candidate settings of SWANN from whole-set recall tables: bench/swann_lowbatch.py outputs
     (one per claim mode: {"claim": ..., "table": [...]}) or a combined {"tables": {mode: [...]}}
     (mode names "swann" = evaluation, "claimexp" = expansion are accepted). V = 1 rows are one
-    branch per query, identical in both modes, and become mode "V1"."""
+    branch per query, identical in both modes, and become mode "V1". A run with the shared bound
+    off (swann_lowbatch.py --no-bound) is mode "<claim>|tauoff" (see `variant`)."""
     alias = {"swann": "evaluation", "claimexp": "expansion"}
     cands, seen = [], set()
     for p in paths:
         j = json.loads(Path(p).read_text())
-        tables = j["tables"] if "tables" in j else {j.get("claim", "evaluation"): j["table"]}
+        tables = j["tables"] if "tables" in j else {
+            mode_label(j.get("claim", "evaluation"), j.get("bound", True)): j["table"]}
         for tm, tab in tables.items():
             tm = alias.get(tm, tm)
             if tm not in modes:

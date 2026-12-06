@@ -16,7 +16,8 @@ settings are probed on a few batches and the --finalists fastest are timed in fu
 Each batch is the best of --repeats after a warm-up. The timer holds seed selection, rotation,
 search and rerank. Rows record the setting, the fill V * Q / C, and the best V = 1 setting.
 --claim selects the claim mode of the branches; run once per mode, the `table` of each run is
-the candidate grid of bench/table4/swann_tune.py (Table 4).
+the candidate grid of bench/table4/swann_tune.py (Table 3). --claim share / none and --no-bound
+give the coordination variants of Table "coord" (bench/coordination.py tunes them).
 
 usage: python bench/swann_lowbatch.py --data $DATA/msmarco-oai3072 --graph G_swann.npy \
            --L 10 12 16 32 64 --targets 0.95 0.99 --batches 1 10 --lat-nq 2000 --out results/lowb.json
@@ -152,7 +153,8 @@ def main():
     ap.add_argument("--graph", default="G_swann.npy")
     ap.add_argument("--format", default="4bit", choices=["4bit", "fp16", "fp32"])
     ap.add_argument("--scoring", default="mma", choices=["mma", "dp4a", "float"])
-    ap.add_argument("--claim", default="evaluation", choices=["evaluation", "expansion"])
+    ap.add_argument("--claim", default="evaluation", choices=list(E.COORDINATION))
+    ap.add_argument("--no-bound", action="store_true", help="shared bound tau off (ablation)")
     ap.add_argument("--k", type=int, default=10)
     ap.add_argument("--batches", type=int, nargs="+", default=[1, 10, 100, 1000, 10000])
     ap.add_argument("--L", type=int, nargs="+", default=[10, 12, 16, 32, 64])
@@ -173,7 +175,7 @@ def main():
     if min(a.L) < a.k:
         raise SystemExit("every L must be >= k")
     ds = Dataset(a.data)
-    sr = Searcher(ds, a.graph, a.format, a.scoring, a.P, a.k, claim=a.claim)
+    sr = Searcher(ds, a.graph, a.format, a.scoring, a.P, a.k, claim=a.claim, bound=not a.no_bound)
     depths = a.depth if a.format == "4bit" else [0]
     Ls = sorted(set(a.L) | set(a.single_L))
     C = {}
@@ -252,6 +254,7 @@ def main():
                           f"fill={r['fill']:.2f} p50={r['lat_p50_ms']:.3f} p95={r['lat_p95_ms']:.3f} "
                           f"rec={s['recall_tie']:.4f}", flush=True)
     write_json(a.out, corpus=ds.name, graph=a.graph, format=a.format, scoring=a.scoring, claim=a.claim,
+               bound=not a.no_bound,
                k=a.k, P=a.P, nq=sr.nq, C=C, table=table, rows=rows)
 
 

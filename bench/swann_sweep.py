@@ -10,7 +10,9 @@ arm (shared distance table with claims, shared bound, eps stop), the whole query
 one batch (split only so the per-query visited tables stay within 8 GB), best of --repeats after
 one warm-up, tie-aware recall@k. The timer holds seed selection, the query rotation (4-bit), the
 search and the fp16 rerank (4-bit). Claims are at evaluation (--claim evaluation, the paper's
-whole-set mode); --claim expansion gives the other mode (the claim-mode comparison).
+whole-set mode); --claim expansion gives the other mode (the claim-mode comparison), and
+--claim share / none and --no-bound the coordination variants of Table "coord" (distance sharing
+without claims, no shared table; the shared bound tau off).
 
 Formats: "4bit" stores 4-bit codes of the rotated vectors plus an fp16 rerank copy; --scoring
 selects how the codes are scored: "mma" (SynQ on int8 Tensor Cores, SWANN), "dp4a" (the same
@@ -49,9 +51,9 @@ class Searcher:
     (swann_sweep.py with a sync between, to report the selection time separately)."""
 
     def __init__(self, ds, graph, fmt="4bit", scoring="mma", P=4096, k=10, host=False,
-                 claim="evaluation"):
+                 claim="evaluation", bound=True):
         self.ds, self.fmt, self.scoring, self.k, self.host = ds, fmt, scoring, k, host
-        self.claim = claim
+        self.claim, self.bound = claim, bound
         self.ip = ds.ip
         self.metric = E.METRIC_IP if ds.ip else E.METRIC_L2
         n = int(ds.man.get("n", ds.n))
@@ -180,7 +182,7 @@ class Searcher:
 
     def search(self, Qs, seeds, L, eps, B=64, depth=32):
         """Search (+ rotation and rerank for 4-bit). Returns (ids on the GPU, state)."""
-        kw = dict(k=self.k, L=L, B=B, stop_eps=eps, shared_cache=True, shared_bound=True,
+        kw = dict(k=self.k, L=L, B=B, stop_eps=eps, shared_cache=True, shared_bound=self.bound,
                   exclusive=True, elide_visited=True, deg=self.deg, claim=self.claim)
         if self.fmt != "4bit":
             ids, _, st = E.search(self.Xs, self.G, Qs, seeds, metric=self.metric, **kw)
@@ -233,8 +235,10 @@ def main():
     ap.add_argument("--format", nargs="+", default=["4bit"], choices=["4bit", "fp16", "fp32"])
     ap.add_argument("--scoring", default="mma", choices=["mma", "dp4a", "float"],
                     help="4-bit scoring: SynQ on int8 MMAs, SynQ with __dp4a, or float unpack")
-    ap.add_argument("--claim", default="evaluation", choices=["evaluation", "expansion"],
-                    help="claim mode of the branches (the paper's whole-set results: evaluation)")
+    ap.add_argument("--claim", default="evaluation", choices=list(E.COORDINATION),
+                    help="claim mode of the branches (the paper's whole-set results: evaluation); "
+                         "share / none: the coordination variants without claims")
+    ap.add_argument("--no-bound", action="store_true", help="turn the shared bound tau off (ablation)")
     ap.add_argument("--seeds", default="nearest", choices=["nearest", "random"],
                     help="nearest: the V nearest pool entries (SWANN); random: V uniform corpus ids")
     ap.add_argument("--P", type=int, default=4096, help="seed pool size")
@@ -254,7 +258,8 @@ def main():
     rows = []
     for fmt in a.format:
         try:
-            sr = Searcher(ds, a.graph, fmt, a.scoring, a.P, k, host=a.host, claim=a.claim)
+            sr = Searcher(ds, a.graph, fmt, a.scoring, a.P, k, host=a.host, claim=a.claim,
+                          bound=not a.no_bound)
         except torch.OutOfMemoryError:
             torch.cuda.empty_cache()
             print(fmt, "OOM", flush=True)
@@ -298,7 +303,8 @@ def main():
                                 continue
                             got = np.concatenate(outs)
                             r = dict(prec=fmt, scoring=a.scoring if fmt == "4bit" else "float",
-                                     seeds=a.seeds, claim=a.claim, depth=depth, V=V, L=L, B=B, eps=eps,
+                                     seeds=a.seeds, claim=a.claim, bound=not a.no_bound, depth=depth,
+                                     V=V, L=L, B=B, eps=eps,
                                      chunk=cq,
                                      recall_tie=sr.recall(got), dist_per_q=de / nq, exp_per_q=ex / nq,
                                      probes_per_q=pr / nq, refused_per_q=rf / nq,
@@ -312,7 +318,7 @@ def main():
         del sr
         torch.cuda.empty_cache()
     write_json(a.out, corpus=ds.name, nq=ds.nq, d=ds.d, k=k, graph=a.graph, P=a.P,
-               seeds=a.seeds, claim=a.claim, host=a.host, rows=rows)
+               seeds=a.seeds, claim=a.claim, bound=not a.no_bound, host=a.host, rows=rows)
 
 
 if __name__ == "__main__":

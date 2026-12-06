@@ -22,7 +22,7 @@ from pathlib import Path
 
 import torch
 
-from common4 import BENCH, Output, load_grid, recall_timed   # noqa: F401  (sets sys.path)
+from common4 import BENCH, Output, load_grid, recall_timed, variant   # noqa: F401  (sets sys.path)
 import latlib as LL                                          # noqa: E402
 from tuning import tune                                      # noqa: E402
 from common import Dataset                                   # noqa: E402
@@ -35,7 +35,9 @@ def main():
     ap.add_argument("--data", type=Path, required=True)
     ap.add_argument("--graph", default="G_swann.npy")
     ap.add_argument("--grid", type=Path, nargs="+", required=True, help="swann_lowbatch.py outputs")
-    ap.add_argument("--modes", nargs="+", default=["evaluation", "expansion"])
+    ap.add_argument("--modes", nargs="+", default=["evaluation", "expansion"],
+                    help="claim modes to tune (also share, none, and <mode>|tauoff for grids run with "
+                         "--no-bound)")
     ap.add_argument("--scoring", default="mma", choices=["mma", "dp4a", "float", "fp16mma"])
     ap.add_argument("--P", type=int, default=4096)
     ap.add_argument("--batches", type=int, nargs="+", default=[1, 10])
@@ -57,10 +59,10 @@ def main():
                  protocol=__doc__, selection=__import__("tuning").__doc__, passes=LL.__doc__)
 
     def call_for(s, Q):
-        claim = "evaluation" if s["mode"] == "V1" else s["mode"]
+        claim, bound = variant(s["mode"])
 
         def call(Qs):
-            sr.claim = claim
+            sr.claim, sr.bound = claim, bound
             return sr.run(Qs, s["V"], s["L"], s["eps"], s["B"], s["depth"])[0]
         return call
 
