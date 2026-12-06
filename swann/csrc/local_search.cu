@@ -45,6 +45,35 @@
                       // [10] claim-table lookups
 #define CPROBE  32    // bounded probe into the shared cache; a miss just recomputes
 
+// Test-only event log (`SWANN_TRACE=1` builds a separate extension with
+// -DSWANN_TRACE; engine.trace_*). Every seed evaluation, neighbour evaluation,
+// cached read, refusal, expansion and failed claim probe of every branch is
+// appended to a device buffer, so a test can rebuild each branch's list on the
+// CPU from what the branch was actually offered. Without the flag every TRACE_*
+// below expands to nothing and the kernels are the released ones.
+#ifdef SWANN_TRACE
+enum { TR_SEED = 0, TR_EVAL = 1, TR_READ = 2, TR_REFUSE = 3, TR_EXPAND = 4, TR_XREFUSE = 5,
+       TR_PFAIL = 6, TR_SEEDCLAIM = 7, TR_DUPLIST = 8 };
+__device__ int* g_trace = nullptr;               // [cap, 8] int32 records
+__device__ unsigned* g_trace_n = nullptr;        // records written (may exceed cap: overflow)
+__device__ int g_trace_cap = 0;
+__device__ __noinline__ void trace_ev(int kind, int q, int j, int v, float d, int step, int aux) {
+    int* b = g_trace;
+    if (b == nullptr) return;
+    const unsigned i = atomicAdd(g_trace_n, 1u);
+    if (i >= (unsigned)g_trace_cap) return;
+    int* r = b + (size_t)i * 8;
+    r[0] = kind; r[1] = q; r[2] = j; r[3] = v; r[4] = __float_as_int(d); r[5] = step; r[6] = aux; r[7] = 0;
+}
+#define TRACE_EV(kind, v, d, step, aux) trace_ev((kind), q, j, (v), (d), (step), (aux))
+#define TRACE_PARAMS , int q, int j
+#define TRACE_ARGS , q, j
+#else
+#define TRACE_EV(kind, v, d, step, aux) ((void)0)
+#define TRACE_PARAMS
+#define TRACE_ARGS
+#endif
+
 // H == 1 means the per-branch visited table is switched off. In exclusive mode
 // the per-query cache already refuses a node that anyone -- including this
 // branch -- has claimed, so the second table is redundant there, and dropping it
@@ -399,12 +428,14 @@ __device__ __noinline__ bool in_list(const int* s_id, int L, int kv) {
 // expansion) in claims-at-evaluation mode, so that no other branch evaluates
 // and keeps them a second time.
 __device__ __noinline__ void claim_seeds(const int* s_id, const float* s_d, const unsigned char* s_e, int L,
-                                         int* cid, float* cdd, int Hc, int epoch, int tid, int* ctr) {
+                                         int* cid, float* cdd, int Hc, int epoch, int tid, int* ctr
+                                         TRACE_PARAMS) {
     for (int i = tid; i < L; i += BLOCK) {
         if (s_id[i] >= 0 && s_e[i] == 0) {
             int cst = CACHE_MINE;
             const int pos = cache_slot(cid, Hc, s_id[i], epoch, &cst);
             atomicAdd(&ctr[10], 1);
+            TRACE_EV(pos >= 0 ? TR_SEEDCLAIM : TR_PFAIL, s_id[i], s_d[i], 0, pos >= 0 ? cst : -1);
             if (pos >= 0 && cst == CACHE_MINE) cache_publish(cid, cdd, pos, s_id[i], epoch, s_d[i]);
         }
     }
@@ -608,6 +639,7 @@ __global__ void init_kernel(const XT* __restrict__ X,
                     if (lane == 0) {
                         c_id[si] = v; c_d[si] = d; c_l[si] = (unsigned char)si;
                         atomicAdd(&ctr[1], 1);
+                        TRACE_EV(TR_SEED, v, d, 0, si);
                     }
                 }
             }
@@ -1088,7 +1120,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
     if (tid == 0) { s_best_k = FLT_MAX; s_stall = 0; s_crowd_run = 0; }
     __syncthreads();
     if (exclusive == 1 && Hc > 0 && ctr[0] == 0) {   // claims at evaluation: claim the seeds first
-        claim_seeds(s_id, s_d, s_e, L, cid, cdd, Hc, cache_epoch, tid, ctr);
+        claim_seeds(s_id, s_d, s_e, L, cid, cdd, Hc, cache_epoch, tid, ctr TRACE_ARGS);
         __syncthreads();
     }
 
@@ -1155,9 +1187,12 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                                 const int cpos = cache_slot(cid, Hc, s_id[i], cache_epoch, &cst);
                                 ctr[10] += 1;
                                 if (cpos >= 0 && cst != CACHE_MINE) {
-                                    s_e[i] = 2; ctr[4] += 1; continue;
+                                    s_e[i] = 2; ctr[4] += 1;
+                                    TRACE_EV(TR_XREFUSE, s_id[i], s_d[i], ctr[0], cst);
+                                    continue;
                                 }
                                 if (cpos >= 0) ctr[5] += 1;
+                                else TRACE_EV(TR_PFAIL, s_id[i], s_d[i], ctr[0] + 1, 1);
                             }
                             s_slot = i;
                         }
@@ -1166,6 +1201,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
             }
             if (s_slot >= 0) {
                 s_e[s_slot] = 1; s_p = s_id[s_slot]; s_plin = s_l[s_slot]; ctr[0] += 1;
+                TRACE_EV(TR_EXPAND, s_id[s_slot], s_d[s_slot], ctr[0], s_slot);
             } else {
                 ctr[3] = 1;
             }
@@ -1226,15 +1262,18 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
             int slot = -1, state = CACHE_MINE;
             float d = FLT_MAX;
             if (HcE > 0) { slot = p_slot[i]; d = p_d[i]; state = (int)p_claim[i]; }
+            if (HcE > 0 && slot < 0) TRACE_EV(TR_PFAIL, v, 0.f, ctr[0], 0);
             const bool others = (slot >= 0) && (state != CACHE_MINE);
             if (exclusive && others) {
                 atomicAdd(&ctr[4], 1); atomicAdd(&s_cov, 1);
+                TRACE_EV(TR_REFUSE, v, 0.f, ctr[0], state);
             } else if (d == FLT_MAX) {
                 const int k = atomicAdd(&s_nc, 1);
                 k_v[k] = v; k_nidx[k] = i; k_slot[k] = slot; k_st[k] = state;
             } else {
                 atomicAdd(&ctr[4], 1);
                 c_id[i] = v; c_d[i] = d; c_l[i] = plin;
+                TRACE_EV(TR_READ, v, d, ctr[0], 0);
             }
         }
         __syncthreads();
@@ -1256,6 +1295,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                 atomicAdd(&ctr[1], 1);
                 const int ni = k_nidx[idx];
                 c_id[ni] = v; c_d[ni] = d; c_l[ni] = plin;
+                TRACE_EV(TR_EVAL, v, d, ctr[0], 0);
             };
             if (tc4 == 3) {
                 // tc4 == 3: the SynQ score on CUDA cores. The same integers the
@@ -1392,6 +1432,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                             d = p_d[nidx];
                             state = (int)p_claim[nidx];
                         }
+                        if (HcE > 0 && slot < 0 && lane == 0) TRACE_EV(TR_PFAIL, v, 0.f, ctr[0], 0);
                         // Another branch owns this node, published or not. In
                         // exclusive mode that is the claim and the node is left
                         // to them; a reserved slot counts the same way, which is
@@ -1399,6 +1440,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                         const bool others = (slot >= 0) && (state != CACHE_MINE);
                         if (exclusive && others) {
                             if (lane == 0) atomicAdd(&ctr[4], 1);
+                            if (lane == 0) TRACE_EV(TR_REFUSE, v, 0.f, ctr[0], state);
                         } else if (d == FLT_MAX) {               // not cached yet
                             // Decide from the code before paying for the vector:
                             // a candidate the estimate puts beyond the queue's
@@ -1439,10 +1481,12 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                                         atomicAdd(&ctr[5], 1);
                                     }
                                     atomicAdd(&ctr[1], 1);
+                                    TRACE_EV(TR_EVAL, v, d, ctr[0], 0);
                                 }
                             }
                         } else if (lane == 0) {
                             atomicAdd(&ctr[4], 1);
+                            TRACE_EV(TR_READ, v, d, ctr[0], 0);
                         }
                         const bool taken = exclusive && others;
                         if (lane == 0 && taken) atomicAdd(&s_cov, 1);
@@ -1490,6 +1534,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                 const bool unclaimed = (H == 1) && (Hc == 0 || p_slot[tid] < 0);
                 if (keep && unclaimed && in_list(s_id, L, kv)) {
                     keep = false; atomicAdd(&ctr[7], 1);
+                    TRACE_EV(TR_DUPLIST, kv, kd, ctr[0], 0);
                 }
             }
             if (tid == 0) s_nkeep = 0;
@@ -2138,6 +2183,28 @@ std::vector<at::Tensor> merge_branches(at::Tensor bids, at::Tensor bdist, int64_
 
 
 
+// Install (or remove, with empty tensors) the trace buffer of a SWANN_TRACE build.
+// A normal build refuses a non-empty buffer, so a test cannot silently log nothing.
+static void set_trace(torch::Tensor buf, torch::Tensor counter) {
+#ifdef SWANN_TRACE
+    int* p = nullptr; unsigned* n = nullptr; int cap = 0;
+    if (buf.numel()) {
+        TORCH_CHECK(buf.is_cuda() && buf.scalar_type() == torch::kInt32 && buf.is_contiguous() &&
+                    buf.dim() == 2 && buf.size(1) == 8, "trace buffer: contiguous cuda int32 [cap, 8]");
+        TORCH_CHECK(counter.is_cuda() && counter.scalar_type() == torch::kInt32 && counter.numel() == 1,
+                    "trace counter: cuda int32 [1]");
+        p = buf.data_ptr<int>(); n = reinterpret_cast<unsigned*>(counter.data_ptr<int>());
+        cap = (int)buf.size(0);
+    }
+    C10_CUDA_CHECK(cudaMemcpyToSymbol(g_trace, &p, sizeof(p)));
+    C10_CUDA_CHECK(cudaMemcpyToSymbol(g_trace_n, &n, sizeof(n)));
+    C10_CUDA_CHECK(cudaMemcpyToSymbol(g_trace_cap, &cap, sizeof(int)));
+#else
+    TORCH_CHECK(buf.numel() == 0, "set_trace: this build has no event log (load it with SWANN_TRACE=1)");
+    (void)counter;
+#endif
+}
+
 // Which limit actually caps the kernel's residency, reported by the driver
 // rather than inferred. The background section's claim that the fp32 query
 // vector is the occupancy budget is a claim about *which* of three limits binds
@@ -2197,6 +2264,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     mod.def("set_tc4",     &set_tc4,     "4-bit expansion on Tensor Cores: 0 off, 1 int4 MMA (native on sm_80), 2 int8 MMA (native on sm_80/90/120), 3 SynQ with __dp4a, 5 SynQ on FP16 MMAs");
     mod.def("merge_branches", &merge_branches,
             "dedup by id and take the k nearest, one block per query");
+    mod.def("set_trace", &set_trace,
+            "test-only event log (SWANN_TRACE=1 build): int32 [cap, 8] buffer + int32 [1] counter, or empty tensors (off)");
     mod.def("occupancy", &occupancy,
             "blocks/SM and which of threads, shared memory or registers caps it");
 }

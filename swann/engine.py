@@ -55,10 +55,75 @@ NCTR = 11        # expansions, distance evals, hash failures, exhausted,
                 # cache hits, cache slots claimed, ..., claim-table lookups
 CLAIM_MODES = {"evaluation": 1, "expansion": 2}
 
+_TRACE_BUILD = False
+
+
 def ext():
     """The compiled search extension (built on first use, then cached)."""
     from ._ext import search_ext
-    return search_ext()
+    return search_ext(trace=_TRACE_BUILD)
+
+
+def use_trace_build(on: bool) -> bool:
+    """Test-only: route every later call to the SWANN_TRACE build (a separate module with the
+    event log, `Trace`) or back to the normal one. Returns the old setting. The scoring mode is
+    per module, so call `set_scoring` again after switching. Never time the trace build."""
+    global _TRACE_BUILD
+    was, _TRACE_BUILD = _TRACE_BUILD, bool(on)
+    return was
+
+
+# Event kinds of the trace build's log (csrc/local_search.cu, TR_*). A record is int32
+# [kind, query, branch, node, score (float bits), step, aux, 0]; `step` is the branch's
+# expansion count when the event happened (0 = init / before the first expansion).
+TRACE_KINDS = {0: "seed",        # seed evaluated at init (score = seed score)
+               1: "eval",        # neighbour evaluated by this branch (score)
+               2: "read",        # neighbour's distance read from the shared table (score)
+               3: "refuse",      # neighbour refused: claimed by another branch (aux = slot state)
+               4: "expand",      # node selected for expansion (score = its list score, aux = slot)
+               5: "xrefuse",     # claims at expansion: selection refused (claimed by another)
+               6: "probe_fail",  # claim-table probe gave up after 32 slots (aux 0 = neighbour,
+                                 # 1 = selection-time claim; seed claims carry aux -1)
+               7: "seed_claim",  # claims at evaluation: seed claimed (aux = slot state, 1 = mine)
+               8: "dup_list"}    # unclaimed candidate kept out of a list that holds it
+
+
+class Trace:
+    """The event log of the trace build: `with Trace(cap) as tr: ...; ev = tr.events()`.
+
+    Needs `use_trace_build(True)` first. Records past `cap` are dropped and counted
+    (`overflowed`)."""
+
+    def __init__(self, cap: int = 1 << 20, device="cuda"):
+        self.buf = torch.zeros((cap, 8), dtype=torch.int32, device=device)
+        self.n = torch.zeros(1, dtype=torch.int32, device=device)
+
+    def __enter__(self):
+        ext().set_trace(self.buf, self.n)
+        return self
+
+    def __exit__(self, *exc):
+        torch.cuda.synchronize()
+        e = torch.empty(0, dtype=torch.int32, device=self.buf.device)
+        ext().set_trace(e, e)
+        return False
+
+    @property
+    def overflowed(self) -> int:
+        return max(0, int(self.n.item()) - self.buf.shape[0])
+
+    def events(self):
+        """numpy structured array: kind, q, j, v, d (float32), step, aux."""
+        import numpy as np
+        m = min(int(self.n.item()), self.buf.shape[0])
+        r = self.buf[:m].cpu().numpy()
+        out = np.zeros(m, dtype=[("kind", "i4"), ("q", "i4"), ("j", "i4"), ("v", "i4"),
+                                 ("d", "f4"), ("step", "i4"), ("aux", "i4")])
+        for c, f in enumerate(("kind", "q", "j", "v")):
+            out[f] = r[:, c]
+        out["d"] = r[:, 4].view(np.float32)
+        out["step"], out["aux"] = r[:, 5], r[:, 6]
+        return out
 
 
 SCORING = {"float": 0, "int4": 1, "mma": 2, "dp4a": 3, "fp16mma": 5}
