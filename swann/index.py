@@ -53,10 +53,15 @@ class SearchConfig:
               evaluations not shared), or "auto" (default): "expansion" for a
               search call of at most AUTO_EXPANSION_MAX_BATCH queries and
               "evaluation" for larger batches. This is the paper's choice:
-              claims at expansion are faster at batches of 1 and 10 (Table 4),
+              claims at expansion are faster at batches of 1 and 10 (Table 3),
               claims at evaluation on the whole query set (Figure 5, Table 2).
+              The coordination ablation (Table 5) adds "share" (the table shares
+              distances, no claims) and "none" (independent branches, no table).
+    bound     the shared bound tau on the query's k-th distance (default on; off
+              only for the coordination ablation).
     format    "4bit" (default), or "fp16" / "fp32" vectors with exact distances
-              on CUDA cores (the paper's fp16 and fp32 variants).
+              on CUDA cores (the paper's fp16 and fp32 variants; fp16 is always
+              available, fp32 needs formats=(..., "fp32")).
     """
     branches: int = 8
     queue: int = 16
@@ -66,10 +71,11 @@ class SearchConfig:
     scoring: str = "mma"
     format: str = "4bit"
     claim: str = "auto"
+    bound: bool = True
 
 
 AUTO_EXPANSION_MAX_BATCH = 10     # claim="auto": batches up to this size claim at expansion
-CLAIMS = ("auto", "evaluation", "expansion")
+CLAIMS = ("auto", "evaluation", "expansion", "share", "none")
 
 
 def claim_mode(claim: str, batch: int) -> str:
@@ -234,8 +240,8 @@ class Index:
         ent = S.select_nearest(Q, self.pool_vectors, cfg.branches, metric=self._m)
         seeds = self.pool[ent].to(torch.int32)
         common = dict(k=k, L=cfg.queue, B=cfg.budget, stop_eps=cfg.stop_eps, deg=self.deg,
-                      shared_cache=True, shared_bound=True, exclusive=True, elide_visited=True,
-                      claim=cfg.claim)
+                      shared_cache=True, shared_bound=bool(cfg.bound), exclusive=True,
+                      elide_visited=True, claim=cfg.claim)
         if cfg.format != "4bit":
             X = self.X32 if cfg.format == "fp32" else self.X16
             ids, dist, _ = E.search(X, self.G, Q, seeds, metric=self._m, **common)

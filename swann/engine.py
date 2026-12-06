@@ -16,7 +16,11 @@ Claims come in two modes (`claim`, Section 4 of the paper):
   "expansion"   a branch claims a node only when it selects it for expansion
                 and skips nodes another branch has claimed; evaluations are not
                 shared (each branch keeps its own visited table). One table
-                lookup per expansion: faster at batches of 1 and 10 (Table 4).
+                lookup per expansion: faster at batches of 1 and 10 (Table 3).
+
+The coordination ablation (Table 5) adds two variants without claims, "share"
+(the table shares distances only) and "none" (no table), and turns the shared
+bound tau on and off (`shared_bound`); see `COORDINATION`.
 
 The semantics are fixed here so that every caller searches the same way:
 
@@ -54,6 +58,12 @@ METRIC_L2 = 1   # distance = ||q - x||^2
 NCTR = 11        # expansions, distance evals, hash failures, exhausted,
                 # cache hits, cache slots claimed, ..., claim-table lookups
 CLAIM_MODES = {"evaluation": 1, "expansion": 2}
+# The coordination variants of the paper's ablation (Table "coord"): `claim` may also name
+# the two variants without claims, which then set the shared table on their own.
+#   "none"   no shared table: branches independent (private visited tables, no sharing)
+#   "share"  the shared table shares distances only: a node another branch has scored is
+#            not scored again, but it is queued and may be expanded by several branches
+COORDINATION = ("none", "share", "evaluation", "expansion")
 
 _TRACE_BUILD = False
 
@@ -518,7 +528,7 @@ def init_states(X, Qv, seeds, L=16, B=16, D=None,
                 stop_eps=-1.0, kstop=10, shared_cache=False,
                 shared_bound=False, exclusive=False, stall_patience=0,
                 crowd_frac=0.0, elide_visited=False, xscale=None,
-                xbits=4, claim="evaluation") -> SearchState:
+                xbits=4, claim="evaluation", cache_slots=None) -> SearchState:
     """One state per (query, branch).
 
     `seeds` is int32 [Q, J] for one entry per branch, or [Q, J, V] for V entries
@@ -527,10 +537,19 @@ def init_states(X, Qv, seeds, L=16, B=16, D=None,
     more than one, where several branches cost several times as much.
 
     `claim` ("evaluation" or "expansion") is the claim mode used when
-    `exclusive` is on (see the module docstring).
+    `exclusive` is on (see the module docstring). "none" and "share" select the
+    variants without claims and override `shared_cache` / `exclusive`
+    (`COORDINATION`); `shared_bound` stays the caller's.
+
+    `cache_slots` overrides the shared table's size (a power of two; default
+    `cache_size(J, B, D)`). For tests: a tiny table makes the 32-slot claim probe fail.
     """
-    if claim not in CLAIM_MODES:
-        raise ValueError(f"claim must be one of {sorted(CLAIM_MODES)}")
+    if claim not in COORDINATION:
+        raise ValueError(f"claim must be one of {COORDINATION}")
+    if claim == "none":
+        shared_cache, exclusive, claim = False, False, "evaluation"
+    elif claim == "share":
+        shared_cache, exclusive, claim = True, False, "evaluation"
     assert X.is_cuda and X.is_contiguous() and X.dtype in (
         torch.float32, torch.float16, torch.uint8)
     assert Qv.is_cuda and Qv.dtype == torch.float32 and Qv.is_contiguous()
@@ -569,7 +588,9 @@ def init_states(X, Qv, seeds, L=16, B=16, D=None,
         if X.shape[0] > _CACHE_MAX_N:
             raise ValueError(f"the shared claim table keys node ids in 24 bits: n must be "
                              f"<= {_CACHE_MAX_N:,} (got {X.shape[0]:,}); search without it")
-        Hc = cache_size(J, B, D)
+        Hc = cache_size(J, B, D) if cache_slots is None else int(cache_slots)
+        if Hc < 1 or Hc & (Hc - 1):
+            raise ValueError(f"cache_slots must be a power of two; got {Hc}")
         # FLT_MAX, not inf, is the kernel's "nothing cached here" sentinel, and
         # the kernel writes it; inf would read back as a perfectly good distance.
         st.cache_id, st.cache_d, st.cache_epoch, cache_clear = \
@@ -815,12 +836,18 @@ def search(X, G, Qv, seeds, k=10, L=16, B=16, metric=METRIC_IP, team_size=None,
            policy=POLICY_BEST, stop_eps=-1.0, shared_cache=False,
            shared_bound=False, exclusive=False, stall_patience=0, crowd_frac=0.0,
            elide_visited=False, chunk=0, codes=None, deg=None, xscale=None,
-           xbits=4, claim="evaluation"):
+           xbits=4, claim="evaluation", cache_slots=None):
     """init -> advance(budget) -> per-branch best-k -> merged top-k. One shot.
 
     `deg` is (deg[N], max_deg) from `graph_degrees(G)`; pass `deg="auto"` to
     derive it here. It is a cost, not an answer: the top-k is identical with and
-    without it. `claim` selects the claim mode when `exclusive` is on.
+    without it. `claim` selects the claim mode when `exclusive` is on, or one of
+    the variants without claims ("none", "share"; see `COORDINATION`).
+
+    The paper's SWANN: shared_cache=True, shared_bound=True, exclusive=True,
+    elide_visited=True, claim "evaluation" (whole query set) or "expansion"
+    (batches of 1 and 10). The coordination ablation varies `claim` over
+    COORDINATION and `shared_bound` (the bound tau) with everything else fixed.
     """
     if deg == "auto":
         deg = graph_degrees(G)
@@ -834,7 +861,7 @@ def search(X, G, Qv, seeds, k=10, L=16, B=16, metric=METRIC_IP, team_size=None,
                      shared_bound=shared_bound, exclusive=exclusive,
                      stall_patience=stall_patience, crowd_frac=crowd_frac,
                      elide_visited=elide_visited, xscale=xscale, xbits=xbits,
-                     claim=claim)
+                     claim=claim, cache_slots=cache_slots)
     if chunk:
         advance_chunked(X, G, Qv, st, B, chunk, codes=codes, deg=deg,
                         xscale=xscale, xbits=xbits)
