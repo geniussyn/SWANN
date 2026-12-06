@@ -448,14 +448,28 @@ def overflow_guard(on: bool) -> bool:
 # searches. Clearing it costs 8 bytes a slot -- 8.4 GB for a 2000-query batch at
 # V = 128, which measured as the whole of the init stage -- and a generation tag
 # in each slot makes the clear unnecessary: a slot written by an earlier search
-# reads as empty. The tag is one byte, so every 255th search clears for real.
+# reads as empty. The tag has 7 bits, so every 127th search clears for real (in
+# init_kernel, on the same stream, before the advance that follows it).
+#
+# Call model. A workspace is keyed by (batch, table size, device, current CUDA
+# stream), so searches on different streams never share slots and may run
+# concurrently. On one stream, calls are ordered by the stream and each one-shot
+# `search` is complete before the next one's init runs. What is not supported is
+# interleaving two live states of the same key: `init_states` of a second search
+# advances the generation under the first, whose later `advance` calls then find
+# their claims stale (extra work and duplicates, never a wrong distance). Resume a
+# state only while no other `init_states` of the same shape has run on that stream.
+# Ids are 24-bit keys in the table, so a shared table needs n < 2^24 - 1.
 _CACHE_WS = {}
 _CACHE_EPOCH_MAX = 127   # the kernel keeps 7 bits for it (CEPOCH_MASK)
+_CACHE_MAX_N = (1 << 24) - 1   # node id + 1 must fit the 24-bit key (CKEY_BITS)
 
 
 def _cache_workspace(Q, Hc, dev):
-    """(cache_id, cache_d, epoch, clear) for this shape, reused across calls."""
-    key = (int(Q), int(Hc), str(dev))
+    """(cache_id, cache_d, epoch, clear) for this shape and the current stream, reused
+    across calls on that stream."""
+    di = dev.index if dev.index is not None else torch.cuda.current_device()
+    key = (int(Q), int(Hc), str(dev), torch._C._cuda_getCurrentRawStream(di))
     ws = _CACHE_WS.get(key)
     if ws is None:
         ws = {"id": torch.empty((Q, Hc), dtype=torch.int32, device=dev),
@@ -470,7 +484,8 @@ def _cache_workspace(Q, Hc, dev):
 
 
 def reset_cache_workspace():
-    """Drop the kept tables. Only needed when the device is being freed."""
+    """Drop the kept tables (one per batch size, table size, device and stream). Only
+    needed when the memory is wanted back, e.g. after searching on many streams."""
     _CACHE_WS.clear()
 
 
@@ -551,6 +566,9 @@ def init_states(X, Qv, seeds, L=16, B=16, D=None,
         stall_patience=int(stall_patience), crowd_frac=float(crowd_frac),
     )
     if shared_cache and J > 1:
+        if X.shape[0] > _CACHE_MAX_N:
+            raise ValueError(f"the shared claim table keys node ids in 24 bits: n must be "
+                             f"<= {_CACHE_MAX_N:,} (got {X.shape[0]:,}); search without it")
         Hc = cache_size(J, B, D)
         # FLT_MAX, not inf, is the kernel's "nothing cached here" sentinel, and
         # the kernel writes it; inf would read back as a perfectly good distance.

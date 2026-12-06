@@ -201,7 +201,13 @@ class Index:
     def search(self, queries, k: int = 10, config: SearchConfig | None = None,
                numpy: bool = True, **overrides):
         """(ids, distances), each (nq, k). Distances are 1 - <q, x> for "ip" and
-        squared L2 for "l2" (from the fp16 copy for the 4-bit format)."""
+        squared L2 for "l2" (from the fp16 copy for the 4-bit format).
+
+        Runs on the current CUDA stream. The per-query claim tables are kept between
+        calls per (batch size, table size, device, stream), so calls on different
+        streams (e.g. one stream per thread) never share them and may run
+        concurrently; calls on one stream are ordered by it. See engine.py, "Call
+        model"."""
         cfg = replace(config or SearchConfig(), **overrides)
         if cfg.format not in self.formats and cfg.format != "fp16":
             raise ValueError(f"format {cfg.format!r} was not prepared (formats={self.formats})")
