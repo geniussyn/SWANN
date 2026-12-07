@@ -132,6 +132,15 @@ shape on one stream: the second `init_states` advances the generation under the
 first. Node ids must be below 2^24 − 1 when branches share a table (24-bit
 keys). `engine.reset_cache_workspace()` frees the kept tables.
 
+**Kernel paths.** The SynQ int8-MMA traversal has four tile configurations
+(8-block plain loop; 4- and 3-block loops with an 8-deep register preload of code
+rows; an 8-warp split-K block for grids of at most one block per SM at d >= 2048),
+picked per launch from the grid size and d; `engine.ext().set_tccfg(c)` forces one
+(-1 = auto). All return the same queues bit for bit (`tests/test_kernel_paths.py`).
+The rerank's tensor path (L2 corpora, depth > 64) is replayed from CUDA graphs
+(`engine.rerank_graphs(False)` turns that off). `engine.defer_overflow_check(True)`
+moves the visited-overflow host read of `search` behind the rerank (off by default).
+
 **Tests.** `pytest tests/` (needs a GPU; every file skips without one).
 `SWANN_TEST_L2=<X.npy>` and `SWANN_TEST_IP=<X.npy>` add the builder's
 exactness test on slices of real corpora. `tests/test_coordination.py` checks

@@ -1,0 +1,119 @@
+"""Every kernel path computes the same answer, bit for bit.
+
+  tile configurations  the 4-bit int8-MMA traversal has four instantiations (TcCfg 0..3:
+                       8-block plain loop, 4- and 3-block pipelined loops, the 8-warp
+                       split-K block) and two control loops (advance_body and the
+                       restructured fast loops). Forced one after another on the same
+                       inputs, they return the same queues, distances, flags and counters:
+                       one branch per query, and several branches run one after another
+                       (claims at evaluation and at expansion, shared bound, eps stop).
+  rerank               the tensor path's exact distance kernel (rerank_dd) equals torch's
+                       arithmetic bit for bit, and the CUDA-graph replay of the tensor
+                       path returns what the eager path returns.
+
+Run: pytest tests/test_kernel_paths.py        (needs an sm_80+ GPU; skipped without one)
+"""
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from swann import engine as E                                        # noqa: E402
+
+pytestmark = pytest.mark.skipif(not (torch.cuda.is_available()
+                                     and torch.cuda.get_device_capability() >= (8, 0)),
+                                reason="needs an sm_80+ CUDA device")
+DEV = "cuda"
+
+
+def corpus(n, d, deg=32, nq=24, seed=0):
+    rng = np.random.default_rng(seed)
+    cent = rng.standard_normal((40, d), dtype=np.float32)
+    X = cent[rng.integers(0, 40, n)] + 0.7 * rng.standard_normal((n, d), dtype=np.float32)
+    X /= np.linalg.norm(X, axis=1, keepdims=True)
+    Q = cent[rng.integers(0, 40, nq)] + 0.7 * rng.standard_normal((nq, d), dtype=np.float32)
+    Q /= np.linalg.norm(Q, axis=1, keepdims=True)
+    Xg = torch.from_numpy(X).to(DEV)
+    sim = Xg @ Xg.T
+    sim.fill_diagonal_(-float("inf"))
+    G = torch.topk(sim, deg, dim=1).indices.to(torch.int32).contiguous()
+    P, sc, rot = E.pack_narrow(Xg, 4)
+    Qr = E.rotate_queries(torch.from_numpy(Q).to(DEV), rot)
+    return dict(P=P, sc=sc, Qr=Qr, G=G, n=n)
+
+
+@pytest.fixture(scope="module", params=[256, 2048])
+def C(request):
+    E.set_scoring("mma")
+    yield corpus(3000, request.param)
+    E.ext().set_tccfg(-1)
+
+
+def run(C, cfg, J, claim, eps, L=24, B=24):
+    E.ext().set_tccfg(cfg)
+    nq = C["Qr"].shape[0]
+    rng = np.random.default_rng(3)
+    seeds = torch.from_numpy(np.stack([rng.choice(C["n"], J, replace=False) for _ in range(nq)])
+                             .astype(np.int32)).to(DEV)
+    st = E.init_states(C["P"], C["Qr"], seeds, L=L, B=B, D=C["G"].shape[1], metric=E.METRIC_IP,
+                       team_size=16, stop_eps=eps, kstop=10, shared_cache=True, shared_bound=True,
+                       exclusive=True, elide_visited=True, xscale=C["sc"], xbits=4, claim=claim)
+    deg = E.graph_degrees(C["G"])
+    for j in range(J):           # branches of a query one after another: a deterministic schedule
+        act = torch.tensor([q * J + j for q in range(nq)], dtype=torch.int32, device=DEV)
+        E.advance(C["P"], C["G"], C["Qr"], st, B, active=act, deg=deg, xscale=C["sc"], xbits=4)
+    torch.cuda.synchronize()
+    return [t.cpu().numpy() for t in (st.ids, st.dist.view(torch.int32), st.expanded, st.counters)]
+
+
+@pytest.mark.parametrize("J,claim,eps", [(1, "evaluation", -1.0), (1, "evaluation", 0.05),
+                                         (4, "evaluation", -1.0), (4, "evaluation", 0.1),
+                                         (4, "expansion", 0.1), (4, "share", 0.1)])
+def test_tile_configs_agree(C, J, claim, eps):
+    ref = run(C, 0, J, claim, eps)
+    for cfg in (1, 2, 3):
+        got = run(C, cfg, J, claim, eps)
+        for name, a, b in zip(("ids", "dist", "expanded", "counters"), ref, got):
+            assert np.array_equal(a, b), f"cfg {cfg} differs from cfg 0 in {name}"
+
+
+@pytest.mark.parametrize("d", [132, 960, 1024, 4096])
+@pytest.mark.parametrize("metric", [E.METRIC_IP, E.METRIC_L2])
+@pytest.mark.parametrize("rows,nd", [(1, 16), (3, 10), (256, 32), (232, 128)])
+def test_rerank_dd_is_torch(d, metric, rows, nd):
+    g = torch.Generator(device=DEV).manual_seed(d + rows)
+    Xf = torch.randn((5000, d), device=DEV, generator=g).half()
+    q = torch.randn((rows, d), device=DEV, generator=g)
+    Ik = torch.randint(0, 5000, (rows, nd), device=DEV, generator=g)
+    alive = torch.rand((rows, nd), device=DEV, generator=g) > 0.1
+    Ik = torch.where(alive, Ik, torch.full_like(Ik, -1))
+    want = E._rerank_dists_torch(Ik, alive, Xf, q, metric)
+    got = E._rerank_dists(Ik, alive, Xf, q, metric)
+    assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+    if 128 < d <= 8160 and rows * nd >= 16:      # where the kernel is taken, compare it directly
+        dd = E.ext().rerank_dd(Ik.contiguous(), alive.contiguous(), Xf, q.contiguous(), metric)
+        assert torch.equal(dd.view(torch.int32), want.view(torch.int32))
+
+
+@pytest.mark.parametrize("metric", [E.METRIC_IP, E.METRIC_L2])
+def test_rerank_graph_equals_eager(metric):
+    g = torch.Generator(device=DEV).manual_seed(1)
+    n, d, Q, J, L = 4000, 960, 300, 3, 24
+    Xf = torch.randn((n, d), device=DEV, generator=g).half()
+    Qv = torch.randn((Q, d), device=DEV, generator=g)
+    ids = torch.randint(-1, n, (Q, J, L), device=DEV, generator=g, dtype=torch.int32)
+    dist = torch.rand((Q, J, L), device=DEV, generator=g)
+    st = E.SearchState(ids=ids, dist=dist, expanded=None, lineage=None, visited=None, counters=None,
+                       B=1, metric=metric, team_size=16)
+    was = E.rerank_graphs(False)
+    try:
+        eager = E.rerank(st, Xf, Qv, k=10, depth=64, metric=metric, fused=False)
+        E.rerank_graphs(True)
+        for _ in range(3):                         # capture, then replays
+            got = E.rerank(st, Xf, Qv, k=10, depth=64, metric=metric, fused=False)
+            assert torch.equal(got, eager)
+    finally:
+        E.rerank_graphs(was)

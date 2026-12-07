@@ -441,6 +441,45 @@ __device__ __noinline__ void claim_seeds(const int* s_id, const float* s_d, cons
     }
 }
 
+// r4: the probe loops of cache_slot / hash_insert from probe `p0` at `pos`, so a
+// caller can issue the first probe of both tables at once and hand the rest here.
+__device__ __forceinline__ int cache_slot_from(int* table, int H, int key, int epoch,
+                                               int* state, unsigned pos, int p0) {
+    const unsigned mask = (unsigned)(H - 1);
+    const int ready = ((epoch & CEPOCH_MASK) << CKEY_BITS) | (key + 1);
+    const int resv  = ready | CRESV;
+    for (int probe = p0; probe < CPROBE; ++probe) {
+        int cur = ((volatile int*)table)[pos];
+        if (cur == ready) { *state = CACHE_READY;    return (int)pos; }
+        if (cur == resv)  { *state = CACHE_RESERVED; return (int)pos; }
+        if ((((unsigned)cur >> CKEY_BITS) & CEPOCH_MASK) != (unsigned)(epoch & CEPOCH_MASK)) {
+            int old = atomicCAS(&table[pos], cur, resv);
+            if (old == cur)   { *state = CACHE_MINE;     return (int)pos; }
+            if (old == ready) { *state = CACHE_READY;    return (int)pos; }
+            if (old == resv)  { *state = CACHE_RESERVED; return (int)pos; }
+        }
+        pos = (pos + 1) & mask;
+    }
+    return -1;
+}
+__device__ __forceinline__ int hash_insert_from(int* table, int H, int key, int* fail,
+                                                unsigned pos, int p0) {
+    const unsigned mask = (unsigned)(H - 1);
+    for (int probe = p0; probe < H; ++probe) {
+        int cur = table[pos];
+        if (cur == 0) {
+            int old = atomicCAS(&table[pos], 0, key + 1);
+            if (old == 0)       return 1;
+            if (old == key + 1) return 0;
+        } else if (cur == key + 1) {
+            return 0;
+        }
+        pos = (pos + 1) & mask;
+    }
+    atomicAdd(fail, 1);
+    return 0;
+}
+
 // The shared copy of the query. At d >= 1536 shared memory is what caps
 // residency and the query is 70-86% of it, so its *copy* is the lever there --
 // not the query itself, which stays fp32 in the asymmetric scheme and is what
@@ -555,6 +594,56 @@ __device__ __forceinline__ void bitonic_sort(int* c_id, float* c_d,
           }
           __syncthreads();
         }
+    }
+}
+
+// r4: bitonic network of n <= 32 E slots held by one warp, E per lane.
+template <int E>
+__device__ __forceinline__ void warp_bitonic(int* c_id, float* c_d, unsigned char* c_l, int lane, int n) {
+    float d[E]; int id[E]; int l[E];
+    #pragma unroll
+    for (int r = 0; r < E; ++r) {
+        const int i = r * 32 + lane;
+        d[r] = FLT_MAX; id[r] = -1; l[r] = 0;
+        if (i < n) { d[r] = c_d[i]; id[r] = c_id[i]; l[r] = c_l[i]; }
+    }
+    for (int k = 2; k <= n; k <<= 1)
+        for (int s = k >> 1; s > 0; s >>= 1) {
+            if (s >= 32) {
+                // register pairs (r, r ^ s/32), indices fixed at compile time
+#define R4_CSW(R, R2)                                                                   \
+                {                                                                       \
+                    const bool asc = ((((R) * 32 + lane) & k) == 0);                    \
+                    const bool sw = asc ? lt(d[R2], id[R2], d[R], id[R]) : lt(d[R], id[R], d[R2], id[R2]); \
+                    if (sw) {                                                           \
+                        float td = d[R]; d[R] = d[R2]; d[R2] = td;                      \
+                        int ti = id[R]; id[R] = id[R2]; id[R2] = ti;                    \
+                        int tl = l[R]; l[R] = l[R2]; l[R2] = tl;                        \
+                    }                                                                   \
+                }
+                if constexpr (E == 2) { R4_CSW(0, 1) }
+                if constexpr (E == 4) {
+                    if (s == 32) { R4_CSW(0, 1) R4_CSW(2, 3) }
+                    else         { R4_CSW(0, 2) R4_CSW(1, 3) }
+                }
+#undef R4_CSW
+            } else {
+                #pragma unroll
+                for (int r = 0; r < E; ++r) {
+                    const float od = __shfl_xor_sync(0xffffffffu, d[r], s);
+                    const int oid = __shfl_xor_sync(0xffffffffu, id[r], s);
+                    const int ol = __shfl_xor_sync(0xffffffffu, l[r], s);
+                    const int i = r * 32 + lane;
+                    const bool wantmin = (((i & k) == 0) == ((i & s) == 0));
+                    const bool take = wantmin ? lt(od, oid, d[r], id[r]) : lt(d[r], id[r], od, oid);
+                    if (take) { d[r] = od; id[r] = oid; l[r] = ol; }
+                }
+            }
+        }
+    #pragma unroll
+    for (int r = 0; r < E; ++r) {
+        const int i = r * 32 + lane;
+        if (i < n) { c_d[i] = d[r]; c_id[i] = id[r]; c_l[i] = (unsigned char)l[r]; }
     }
 }
 
@@ -744,13 +833,134 @@ __device__ __forceinline__ void mma_u8(int* c, unsigned a0, unsigned a1, unsigne
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+// ---- Tensor Core 4-bit (int8 MMA) traversal: memory-level parallelism.
+// The tile loop is bound by the latency of its code-row gathers, not by the MMAs,
+// so the kernel keeps more of them in flight. Nothing here changes what is
+// computed: every variant sums the same integers (in a different order, which
+// integer addition does not see) and feeds them to the same finish().
+//
+// L2 prefetch: right after the probe says a neighbour is fresh (this branch
+// claimed it, or nobody could), prefetch.global.L2 its code row, so the row is on
+// its way while the rest of the decide phase runs. Only on TcCfg instances in
+// PFC_CFG, and only while resident blocks x 64 rows x row bytes <= PFC_MB MB of L2
+// and the grid has at least PFC_MINB blocks (else it evicts what it fetches).
+#define PFC_MB   32
+#define PFC_MINB 16
+#define PFC_CFG  1                  // bit c: TcCfg instance c prefetches
+__constant__ int c_pfc_nsm = 108;   // the device's SM count, set by the host (set_pfc_nsm)
+__device__ __forceinline__ void pfc_row(const unsigned char* a, int bytes) {
+    for (int o = 0; o < bytes; o += 128) asm volatile("prefetch.global.L2 [%0];" :: "l"(a + o));
+}
+// Code-row loads: non-coherent, 256-byte L2 fetch (a row is read 64 B per
+// k-iteration, so one DRAM burst serves four of them).
+__device__ __forceinline__ uint4 tc8_ld(const uint4* p) {
+    uint4 r;
+    asm volatile("ld.global.nc.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+    return r;
+}
+__device__ __forceinline__ void tc8_step(int* c, const uint4& xa, const uint4& xb,
+                                         const unsigned* brow, int k, int g, int t) {
+    const uint4* qp = reinterpret_cast<const uint4*>(brow + 2 * (k * 16 + 4 * t));
+    uint4 q0 = qp[0], q1 = qp[1];
+    if (g >= TC8_COLS) { q0 = make_uint4(0, 0, 0, 0); q1 = q0; }
+    const unsigned wa[4] = {xa.x, xa.y, xa.z, xa.w}, wb[4] = {xb.x, xb.y, xb.z, xb.w};
+    const unsigned qq[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+        mma_u8(c, wa[j] & 0x0F0F0F0Fu, wb[j] & 0x0F0F0F0Fu,
+               (wa[j] >> 4) & 0x0F0F0F0Fu, (wb[j] >> 4) & 0x0F0F0F0Fu, qq[2 * j], qq[2 * j + 1]);
+}
+// Register software pipeline: the code words of k-iteration k+P are requested
+// while iteration k is multiplied, so P KB per warp are in flight instead of
+// the 2 KB of the plain loop (which ptxas unrolls by two). Needs nk % P == 0.
+// NACC 2 splits even/odd k over two accumulators. Integer sums: the same
+// result in any order, so this is bitwise the plain loop.
+template <int P, int NACC>
+__device__ __forceinline__ void tc8_loop(int* c, const uint4* pa, const uint4* pb,
+                                         const unsigned* brow, int nk, int g, int t) {
+    uint4 ra[P], rb[P];
+    int acc[NACC][4];
+    #pragma unroll
+    for (int a = 0; a < NACC; ++a) { acc[a][0] = acc[a][1] = acc[a][2] = acc[a][3] = 0; }
+    #pragma unroll
+    for (int s = 0; s < P; ++s) { ra[s] = tc8_ld(pa + 4 * s); rb[s] = tc8_ld(pb + 4 * s); }
+    for (int k0 = 0; k0 < nk; k0 += P) {
+        #pragma unroll
+        for (int s = 0; s < P; ++s) {
+            const int k = k0 + s;
+            const uint4 xa = ra[s], xb = rb[s];
+            if (k0 + P < nk) { ra[s] = tc8_ld(pa + 4 * (k + P)); rb[s] = tc8_ld(pb + 4 * (k + P)); }
+            const uint4* qp = reinterpret_cast<const uint4*>(brow + 2 * (k * 16 + 4 * t));
+            uint4 q0 = qp[0], q1 = qp[1];
+            if (g >= TC8_COLS) { q0 = make_uint4(0, 0, 0, 0); q1 = q0; }
+            const unsigned wa[4] = {xa.x, xa.y, xa.z, xa.w}, wb[4] = {xb.x, xb.y, xb.z, xb.w};
+            const unsigned qq[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)   // MMA (s, j) goes to accumulator (4s + j) % NACC
+                mma_u8(acc[(4 * s + j) % NACC], wa[j] & 0x0F0F0F0Fu, wb[j] & 0x0F0F0F0Fu,
+                       (wa[j] >> 4) & 0x0F0F0F0Fu, (wb[j] >> 4) & 0x0F0F0F0Fu, qq[2 * j], qq[2 * j + 1]);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int v = acc[0][i];
+        #pragma unroll
+        for (int a = 1; a < NACC; ++a) v += acc[a][i];
+        c[i] = v;
+    }
+}
+// Tile configurations, chosen per launch on the host (advance, set_tccfg): each
+// is its own kernel instantiation with its own register budget.
+//   0: 8 blocks/SM (64 regs), plain loop    -- d <= 1024 at full occupancy
+//   1: 4 blocks/SM (128 regs), 8-deep pipe  -- d >= 2048 (smem caps it at ~6 anyway)
+//   2: 3 blocks/SM (168 regs), 8-deep pipe, 2 accumulators -- grids that fit in 3 blocks/SM
+//   3: wide block (NW = 8 warps, 1 block/SM) for grids of at most one block per SM
+//      at d >= 2048: the first BLOCK threads run every control phase exactly as
+//      before; the extra warps only join the gather, where a tile is split over k
+//      (integer partial sums, exact).
+// FAST: the instance runs the restructured control loop (advance_fast*) when it
+// applies (see advance_tc_kernel); else advance_body.
+template <int CFG> struct TcCfg;
+template <> struct TcCfg<0> { static const int RES = 8, P = 0, NACC = 1, NW = 4, FAST = 0; };
+template <> struct TcCfg<1> { static const int RES = 4, P = 8, NACC = 1, NW = 4, FAST = 1; };
+template <> struct TcCfg<2> { static const int RES = 3, P = 8, NACC = 2, NW = 4, FAST = 1; };
+template <> struct TcCfg<3> { static const int RES = 1, P = 8, NACC = 1, NW = 8, FAST = 1; };
+#define TC3_MINB 16      // cfg 3: a lone block gains nothing from the extra warps (measured Q = 1)
+#define TC3_MIND 2048    // cfg 3: the wide block only pays where the tile's k-loop is long
+// One warp, a k-range of the int8 tile: the partial sums of tc8_tile over
+// k in [k0, k0 + nkc). Same layout of the result as tc8_tile.
+template <int CFG>
+__device__ __forceinline__ void tc8_part(const unsigned char* __restrict__ X, int dim,
+                                         const unsigned* __restrict__ qb, int qbstride,
+                                         const int* k_v, int base, int n, int lane, int k0, int nkc,
+                                         int& hA, int& nA, int& lA, int& hB, int& nB, int& lB) {
+    typedef TcCfg<CFG> C;
+    const int g = lane >> 2, t = lane & 3;
+    const int va = (base + g < n) ? k_v[base + g] : k_v[base];
+    const int vb = (base + g + 8 < n) ? k_v[base + g + 8] : k_v[base];
+    const size_t row = (size_t)(dim >> 1);
+    const uint4* pa = reinterpret_cast<const uint4*>(X + (size_t)va * row) + t + 4 * k0;
+    const uint4* pb = reinterpret_cast<const uint4*>(X + (size_t)vb * row) + t + 4 * k0;
+    const unsigned* brow = qb + (g < TC8_COLS ? g : 0) * qbstride + 32 * k0;
+    int c[4] = {0, 0, 0, 0};
+    if (nkc % 8 == 0)      tc8_loop<8, 1>(c, pa, pb, brow, nkc, g, t);
+    else if (nkc % 4 == 0) tc8_loop<4, 1>(c, pa, pb, brow, nkc, g, t);
+    else if (nkc % 2 == 0) tc8_loop<2, 1>(c, pa, pb, brow, nkc, g, t);
+    else                   tc8_loop<1, 1>(c, pa, pb, brow, nkc, g, t);
+    const int la = __shfl_down_sync(0xffffffffu, c[0], 1);
+    const int lb = __shfl_down_sync(0xffffffffu, c[2], 1);
+    hA = c[0]; nA = c[1]; lA = la; hB = c[2]; nB = c[3]; lB = lb;
+}
 // One warp, 16 candidates k_v[base..base+16). On return lanes with t == 0 hold,
 // for candidate base+g: r[0] = high-plane sum, r[1] = sum n, r[2] = low-plane sum;
 // and r[3..5] the same for candidate base+g+8.
+template <int CFG>
 __device__ __forceinline__ void tc8_tile(const unsigned char* __restrict__ X, int dim,
                                          const unsigned* __restrict__ qb, int qbstride,
                                          const int* k_v, int base, int n, int lane,
                                          int& hA, int& nA, int& lA, int& hB, int& nB, int& lB) {
+    typedef TcCfg<CFG> C;
     const int g = lane >> 2, t = lane & 3;
     const int va = (base + g < n) ? k_v[base + g] : k_v[base];
     const int vb = (base + g + 8 < n) ? k_v[base + g + 8] : k_v[base];
@@ -760,18 +970,15 @@ __device__ __forceinline__ void tc8_tile(const unsigned char* __restrict__ X, in
     const unsigned* brow = qb + (g < TC8_COLS ? g : 0) * qbstride;
     int c[4] = {0, 0, 0, 0};
     const int nk = dim >> 7;
-    for (int k = 0; k < nk; ++k) {
-        const uint4 xa = __ldg(pa + k * 4), xb = __ldg(pb + k * 4);
-        const uint4* qp = reinterpret_cast<const uint4*>(brow + 2 * (k * 16 + 4 * t));
-        uint4 q0 = qp[0], q1 = qp[1];
-        if (g >= TC8_COLS) { q0 = make_uint4(0, 0, 0, 0); q1 = q0; }
-        const unsigned wa[4] = {xa.x, xa.y, xa.z, xa.w}, wb[4] = {xb.x, xb.y, xb.z, xb.w};
-        const unsigned qq[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
-        #pragma unroll
-        for (int j = 0; j < 4; ++j)
-            mma_u8(c, wa[j] & 0x0F0F0F0Fu, wb[j] & 0x0F0F0F0Fu,
-                   (wa[j] >> 4) & 0x0F0F0F0Fu, (wb[j] >> 4) & 0x0F0F0F0Fu, qq[2 * j], qq[2 * j + 1]);
-    }
+    if (C::P >= 2 && nk % (C::P >= 2 ? C::P : 1) == 0)
+        tc8_loop<(C::P >= 2 ? C::P : 2), C::NACC>(c, pa, pb, brow, nk, g, t);
+    else if (C::P >= 2 && nk % 2 == 0)
+        tc8_loop<2, C::NACC>(c, pa, pb, brow, nk, g, t);
+    else
+        for (int k = 0; k < nk; ++k) {
+            const uint4 xa = tc8_ld(pa + k * 4), xb = tc8_ld(pb + k * 4);
+            tc8_step(c, xa, xb, brow, k, g, t);
+        }
     const int la = __shfl_down_sync(0xffffffffu, c[0], 1);   // lane t=1, col 2: low plane
     const int lb = __shfl_down_sync(0xffffffffu, c[2], 1);
     hA = c[0]; nA = c[1]; lA = la; hB = c[2]; nB = c[3]; lB = lb;
@@ -908,7 +1115,7 @@ template <> struct Resident<nib2> { static const int BLOCKS = 12; };
 template <> struct Resident<nib1> { static const int BLOCKS = 12; };
 template <> struct Resident<nib8> { static const int BLOCKS = NIB4_RESIDENT; };
 
-template <int TEAM, typename XT, bool TCK>
+template <int TEAM, typename XT, bool TCK, int CFG = 0>
 __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                                const int*   __restrict__ G,
                                const float* __restrict__ Qv,
@@ -938,7 +1145,9 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
     const int flat = active ? active[blockIdx.x] : (int)(blockIdx.y * gridDim.x + blockIdx.x);
     const int j = active ? (flat % J) : (int)blockIdx.x;
     const int q = active ? (flat / J) : (int)blockIdx.y;
-    const int tid = threadIdx.x;
+    constexpr int NWB = TCK ? TcCfg<CFG>::NW : 4;          // warps in this block
+    const int rtid = threadIdx.x;
+    const int tid = (NWB == 4 || rtid < BLOCK) ? rtid : (1 << 29);   // helpers skip control loops
     const int team = tid / TEAM, lane = tid % TEAM, nteams = BLOCK / TEAM;
     const unsigned tmask = team_mask<TEAM>(tid);
     // One dynamic block, carved to the L and D actually in use (see init_kernel).
@@ -982,6 +1191,16 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
         qrow = (unsigned*)(k_st + nsort);
     }
     __shared__ int s_nc;
+    __shared__ int s_acc[3][(NWB > 4) ? MAXD : 1];   // wide block: split-K partial sums
+    // agentC prefetch gate, using the residency of the TcCfg instance launched
+    constexpr bool pfc = TCK && std::is_same<XT, nib4>::value && ((PFC_CFG >> CFG) & 1);
+    bool pfon = false;
+    if constexpr (pfc) {
+        const long long nb = active ? (long long)gridDim.x : (long long)gridDim.x * gridDim.y;
+        const long long rmax = (long long)TcCfg<CFG>::RES * c_pfc_nsm;
+        const long long res = nb < rmax ? nb : rmax;
+        pfon = res * 64ll * (long long)(dim >> 1) <= (long long)PFC_MB * 1024 * 1024 && nb >= PFC_MINB;
+    }
     __shared__ float s_tlo, s_tdel, s_tred[2][BLOCK / 32];
     __shared__ unsigned long long s_tsum;
     __shared__ int   s_slot, s_p, s_plin;
@@ -1031,7 +1250,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
             lo = fminf(lo, __shfl_xor_sync(0xffffffffu, lo, o));
             hi = fmaxf(hi, __shfl_xor_sync(0xffffffffu, hi, o));
         }
-        if (l32 == 0) { s_tred[0][wid] = lo; s_tred[1][wid] = hi; }
+        if (l32 == 0 && wid < BLOCK / 32) { s_tred[0][wid] = lo; s_tred[1][wid] = hi; }
         if (tid == 0) s_tsum = 0ull;
         __syncthreads();
         if (tid == 0) {
@@ -1118,6 +1337,11 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
     // of the state, it is monotone, and a re-check costs no expansion.
     for (int i = tid; i < 8; i += BLOCK) s_retired[i] = 0u;
     if (tid == 0) { s_best_k = FLT_MAX; s_stall = 0; s_crowd_run = 0; }
+    // r4: the block's own counters 0, 8 and 9 live in shared memory for the call:
+    // only tid 0 of this block touches them, and a global read-modify-write on
+    // the step's critical path is an L2 round trip each.
+    __shared__ int s_c0, s_c8, s_c9;
+    if (tid == 0) { s_c0 = ctr[0]; s_c8 = ctr[8]; s_c9 = ctr[9]; }
     __syncthreads();
     if (exclusive == 1 && Hc > 0 && ctr[0] == 0) {   // claims at evaluation: claim the seeds first
         claim_seeds(s_id, s_d, s_e, L, cid, cdd, Hc, cache_epoch, tid, ctr TRACE_ARGS);
@@ -1125,7 +1349,22 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
     }
 
     for (int step = 0; step < delta; ++step) {
-        if (ctr[0] >= max_expansions) break;          // uniform: ctr[0] only moves in tid 0
+        if (s_c0 >= max_expansions) break;            // uniform: s_c0 only moves in tid 0
+        // The first unexpanded, unretired entry, found by one warp ballot per 32
+        // slots instead of a serial scan in tid 0: the same index.
+        int wfound = -1;
+        if (tid < 32 && !(policy == POLICY_ROUND_ROBIN && V > 1) && !XCL) {
+            for (int b0 = 0; b0 < L; b0 += 32) {
+                const int i = b0 + tid;
+                bool ok = false;
+                if (i < L && s_id[i] >= 0 && s_e[i] == 0) {
+                    const unsigned li = s_l[i];
+                    ok = !(s_retired[li >> 5] & (1u << (li & 31)));
+                }
+                const unsigned m = __ballot_sync(0xffffffffu, ok);
+                if (m) { wfound = b0 + __ffs(m) - 1; break; }
+            }
+        }
         if (tid == 0) {
             s_slot = -1;
             const bool early = (stop_eps >= 0.f);
@@ -1139,7 +1378,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
             // there to move, not a change in what the search may return.
             const int kr = (kstop < L) ? kstop : L;
             float radius = (kr > 0 && s_id[kr - 1] >= 0) ? s_d[kr - 1] : FLT_MAX;
-            if (bound) {                      // what the whole query knows, not this branch
+            if (bound && (early || codes)) {  // (r4: the radius is unused otherwise)
                 const float gb = ((volatile float*)bound)[q];
                 if (gb < radius) radius = gb;
             }
@@ -1159,7 +1398,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                 // longer reach anything good, gives its turns back instead of
                 // spending them.
                 for (int turn = 0; turn < V && s_slot < 0; ++turn) {
-                    const int want = (ctr[0] + turn) % V;
+                    const int want = (s_c0 + turn) % V;
                     if (s_retired[want >> 5] & (1u << (want & 31))) continue;
                     int found = -1;
                     for (int i = 0; i < L; ++i)
@@ -1175,6 +1414,9 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                         if (s_id[i] >= 0 && s_e[i] == 0) { s_slot = i; break; }
                 }
             } else {
+                if (!XCL) {
+                    if (wfound >= 0 && (!early || s_d[wfound] <= limit)) s_slot = wfound;
+                } else
                 for (int i = 0; i < L; ++i)
                     if (s_id[i] >= 0 && s_e[i] == 0) {
                         // s_retired is all zeros unless a crowd or round-robin
@@ -1188,11 +1430,11 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                                 ctr[10] += 1;
                                 if (cpos >= 0 && cst != CACHE_MINE) {
                                     s_e[i] = 2; ctr[4] += 1;
-                                    TRACE_EV(TR_XREFUSE, s_id[i], s_d[i], ctr[0], cst);
+                                    TRACE_EV(TR_XREFUSE, s_id[i], s_d[i], s_c0, cst);
                                     continue;
                                 }
                                 if (cpos >= 0) ctr[5] += 1;
-                                else TRACE_EV(TR_PFAIL, s_id[i], s_d[i], ctr[0] + 1, 1);
+                                else TRACE_EV(TR_PFAIL, s_id[i], s_d[i], s_c0 + 1, 1);
                             }
                             s_slot = i;
                         }
@@ -1200,8 +1442,8 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                     }
             }
             if (s_slot >= 0) {
-                s_e[s_slot] = 1; s_p = s_id[s_slot]; s_plin = s_l[s_slot]; ctr[0] += 1;
-                TRACE_EV(TR_EXPAND, s_id[s_slot], s_d[s_slot], ctr[0], s_slot);
+                s_e[s_slot] = 1; s_p = s_id[s_slot]; s_plin = s_l[s_slot]; s_c0 += 1;
+                TRACE_EV(TR_EXPAND, s_id[s_slot], s_d[s_slot], s_c0, s_slot);
             } else {
                 ctr[3] = 1;
             }
@@ -1215,11 +1457,20 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
         // below is p's own degree, so a node the prune left short does not pay
         // for the slots it did not fill. p is uniform across the block and so
         // is this read, which the broadcast serves out of L1.
+        constexpr bool FUSE = TCK;
+        // r4: the row of G is read with deg[p], not after a barrier (D <= BLOCK).
+        int gv = -1;
+        if (FUSE && tid < D) gv = G[(size_t)p * D + tid];
         const int dp = deg ? deg[p] : D;
         int psort = 2; while (psort < dp && psort < MAXD) psort <<= 1;
 
         for (int i = tid; i < psort; i += BLOCK) { c_id[i] = -1; c_d[i] = FLT_MAX; c_l[i] = 0; }
         if (tid == 0) { s_nbr = 0; s_cov = 0; }
+        if (FUSE && TC) {
+            if (tid == 0) s_nc = 0;
+            if constexpr (NWB > 4)
+                for (int i = rtid; i < MAXD; i += NWB * 32) { s_acc[0][i] = 0; s_acc[1][i] = 0; s_acc[2][i] = 0; }
+        }
         __syncthreads();
 
         // One thread per neighbour, so every table lookup is issued at once.
@@ -1228,13 +1479,15 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
         // rounds with fifteen of sixteen lanes waiting on the shuffle. Here it
         // is one round and no shuffle, and nothing is computed that would not
         // have been: the teams below read the answers instead of fetching them.
-        if (HcE > 0) {
+        if (HcE > 0 && !(FUSE && TC)) {
             for (int i = tid; i < dp; i += BLOCK) {
                 const int v = G[(size_t)p * D + i];
                 int slot = -1, state = CACHE_MINE;
                 float dd = FLT_MAX;
                 if (v >= 0) {
                     slot = cache_slot(cid, Hc, v, cache_epoch, &state);
+                    if (pfc && pfon && (slot < 0 || state == CACHE_MINE))
+                        pfc_row(reinterpret_cast<const unsigned char*>(X) + (size_t)v * (dim >> 1), dim >> 1);
                     // Only a published slot carries a distance. A reserved one
                     // says "someone owns this" and nothing more.
                     dd = (slot >= 0 && state == CACHE_READY)
@@ -1250,7 +1503,88 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
         // ---- Tensor Core 4-bit expansion: decide every neighbour at once, one
         // thread each, then score the fresh ones eight to a warp. Same decisions
         // as the team loop below, in the same order per neighbour.
+        if constexpr (FUSE) {
+        // r4: one pass per neighbour: the first probe of the shared cache and of
+        // the visited table are read together, their claims issued together, and
+        // only a collision walks on. Same per-neighbour operations as the two
+        // phases (the tables are distinct, and nothing crosses threads here).
+        if (tid < dp) {
+            const int i = tid, v = gv;
+            if (v >= 0) {
+                atomicAdd(&s_nbr, 1);
+                const unsigned hpos = 2654435761u * (unsigned)v;
+                int slot = -1, state = CACHE_MINE;
+                const unsigned cpos = HcE > 0 ? (hpos & (unsigned)(HcE - 1)) : 0u;
+                const unsigned vpos = H > 1 ? (hpos & (unsigned)(H - 1)) : 0u;
+                int ccur = 0, vcur = 0;
+                if (HcE > 0) ccur = ((volatile int*)cid)[cpos];
+                if (H > 1) vcur = vis[vpos];
+                const int ready = ((cache_epoch & CEPOCH_MASK) << CKEY_BITS) | (v + 1);
+                const int resv = ready | CRESV;
+                int cres = 0;                 // 0 open, 1 resolved, 2 walk on
+                bool ccas = false;
+                if (HcE > 0) {
+                    if (ccur == ready)      { state = CACHE_READY; slot = (int)cpos; cres = 1; }
+                    else if (ccur == resv)  { state = CACHE_RESERVED; slot = (int)cpos; cres = 1; }
+                    else if ((((unsigned)ccur >> CKEY_BITS) & CEPOCH_MASK) != (unsigned)(cache_epoch & CEPOCH_MASK)) ccas = true;
+                    else cres = 2;
+                }
+                int isnew = 1, vres = 1;      // vres: 1 resolved, 0 CAS issued, 2 walk on
+                if (H > 1) {
+                    if (vcur == 0) vres = 0;
+                    else if (vcur == v + 1) isnew = 0;
+                    else vres = 2;
+                }
+                int cold = 0, vold = 0;
+                if (ccas) cold = atomicCAS(&cid[cpos], ccur, resv);
+                if (H > 1 && vres == 0) vold = atomicCAS(&vis[vpos], 0, v + 1);
+                if (ccas) {
+                    if (cold == ccur)       { state = CACHE_MINE; slot = (int)cpos; cres = 1; }
+                    else if (cold == ready) { state = CACHE_READY; slot = (int)cpos; cres = 1; }
+                    else if (cold == resv)  { state = CACHE_RESERVED; slot = (int)cpos; cres = 1; }
+                    else cres = 2;
+                }
+                if (HcE > 0 && cres == 2) {
+                    state = CACHE_MINE;
+                    slot = cache_slot_from(cid, HcE, v, cache_epoch, &state, (cpos + 1) & (unsigned)(HcE - 1), 1);
+                    if (slot < 0) state = CACHE_MINE;
+                }
+                if (H > 1 && vres == 0) {
+                    if (vold == 0) isnew = 1;
+                    else if (vold == v + 1) isnew = 0;
+                    else vres = 2;
+                }
+                if (H > 1 && vres == 2)
+                    isnew = hash_insert_from(vis, H, v, &ctr[2], (vpos + 1) & (unsigned)(H - 1), 1);
+                if (pfc && pfon && HcE > 0 && (slot < 0 || state == CACHE_MINE))
+                    pfc_row(reinterpret_cast<const unsigned char*>(X) + (size_t)v * (dim >> 1), dim >> 1);
+                p_slot[i] = slot;            // read by the duplicate-list check (H == 1)
+                if (!isnew) {
+                    atomicAdd(&s_cov, 1);
+                } else {
+                    if (HcE > 0 && slot < 0) TRACE_EV(TR_PFAIL, v, 0.f, s_c0, 0);
+                    if (pfc && pfon && HcE <= 0)
+                        pfc_row(reinterpret_cast<const unsigned char*>(X) + (size_t)v * (dim >> 1), dim >> 1);
+                    float d = (HcE > 0 && slot >= 0 && state == CACHE_READY) ? ((volatile float*)cdd)[slot] : FLT_MAX;
+                    const bool others = (slot >= 0) && (state != CACHE_MINE);
+                    if (exclusive && others) {
+                        atomicAdd(&ctr[4], 1); atomicAdd(&s_cov, 1);
+                        TRACE_EV(TR_REFUSE, v, 0.f, s_c0, state);
+                    } else if (d == FLT_MAX) {
+                        const int k = atomicAdd(&s_nc, 1);
+                        k_v[k] = v; k_nidx[k] = i; k_slot[k] = slot; k_st[k] = state;
+                    } else {
+                        atomicAdd(&ctr[4], 1);
+                        c_id[i] = v; c_d[i] = d; c_l[i] = plin;
+                        TRACE_EV(TR_READ, v, d, s_c0, 0);
+                    }
+                }
+            }
+        }
+        } else {
         if (tid == 0) s_nc = 0;
+        if constexpr (NWB > 4)
+            for (int i = rtid; i < MAXD; i += NWB * 32) { s_acc[0][i] = 0; s_acc[1][i] = 0; s_acc[2][i] = 0; }
         __syncthreads();
         for (int i = tid; i < dp; i += BLOCK) {
             const int v = G[(size_t)p * D + i];
@@ -1259,34 +1593,37 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
             int isnew = 1;
             if (H > 1) isnew = hash_insert(vis, H, v, &ctr[2]);
             if (!isnew) { atomicAdd(&s_cov, 1); continue; }
+            if (pfc && pfon && Hc <= 0)
+                pfc_row(reinterpret_cast<const unsigned char*>(X) + (size_t)v * (dim >> 1), dim >> 1);
             int slot = -1, state = CACHE_MINE;
             float d = FLT_MAX;
             if (HcE > 0) { slot = p_slot[i]; d = p_d[i]; state = (int)p_claim[i]; }
-            if (HcE > 0 && slot < 0) TRACE_EV(TR_PFAIL, v, 0.f, ctr[0], 0);
+            if (HcE > 0 && slot < 0) TRACE_EV(TR_PFAIL, v, 0.f, s_c0, 0);
             const bool others = (slot >= 0) && (state != CACHE_MINE);
             if (exclusive && others) {
                 atomicAdd(&ctr[4], 1); atomicAdd(&s_cov, 1);
-                TRACE_EV(TR_REFUSE, v, 0.f, ctr[0], state);
+                TRACE_EV(TR_REFUSE, v, 0.f, s_c0, state);
             } else if (d == FLT_MAX) {
                 const int k = atomicAdd(&s_nc, 1);
                 k_v[k] = v; k_nidx[k] = i; k_slot[k] = slot; k_st[k] = state;
             } else {
                 atomicAdd(&ctr[4], 1);
                 c_id[i] = v; c_d[i] = d; c_l[i] = plin;
-                TRACE_EV(TR_READ, v, d, ctr[0], 0);
+                TRACE_EV(TR_READ, v, d, s_c0, 0);
             }
         }
+        }  // FUSE
         __syncthreads();
         {
             const int nc = s_nc, wid = tid >> 5, l32 = tid & 31;
             const float qlo = s_tlo, qdel = s_tdel;
             constexpr long long OFF = U8 ? 128ll : 8ll;
             const long long qsum8 = OFF * (long long)s_tsum;
-            auto finish = [&](int idx, long long S, long long sn_raw) {
+            auto finish = [&](int idx, long long S, long long sn_raw, float xsv) {
                 const long long sn = sn_raw - OFF * dim;
                 const float acc = qlo * (float)sn + qdel * (float)(S - qsum8);
                 const int v = k_v[idx];
-                const float d = 1.f - (xscale ? xscale[v] : 1.f) * acc;
+                const float d = 1.f - xsv * acc;
                 const int slot = k_slot[idx];
                 if (slot >= 0 && k_st[idx] == CACHE_MINE) {
                     cache_publish(cid, cdd, slot, v, cache_epoch, d);
@@ -1295,7 +1632,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                 atomicAdd(&ctr[1], 1);
                 const int ni = k_nidx[idx];
                 c_id[ni] = v; c_d[ni] = d; c_l[ni] = plin;
-                TRACE_EV(TR_EVAL, v, d, ctr[0], 0);
+                TRACE_EV(TR_EVAL, v, d, s_c0, 0);
             };
             if (tc4 == 3) {
                 // tc4 == 3: the SynQ score on CUDA cores. The same integers the
@@ -1363,7 +1700,8 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                             pk += __shfl_xor_sync(0xffffffffu, pk, off);
                         const int idx = cb + tm * rc + r;
                         if (ln == 0 && ok[r])
-                            finish(idx, (long long)(pk >> 16), (long long)(pk & 0xFFFFull));
+                            finish(idx, (long long)(pk >> 16), (long long)(pk & 0xFFFFull),
+                                   xscale ? xscale[k_v[idx]] : 1.f);
                     }
                 }
             } else if (tc4 == 5) {   // SynQ on FP16 MMAs: the same counts, the same finish()
@@ -1373,23 +1711,75 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                               k_v, base, nc, l32, hA, nA, lA, hB, nB, lB);
                     if ((l32 & 3) == 0) {
                         const int g = l32 >> 2;
-                        if (base + g < nc)     finish(base + g, 256ll * hA + lA, nA);
-                        if (base + g + 8 < nc) finish(base + g + 8, 256ll * hB + lB, nB);
+                        if (base + g < nc)     finish(base + g, 256ll * hA + lA, nA, xscale ? xscale[k_v[base + g]] : 1.f);
+                        if (base + g + 8 < nc) finish(base + g + 8, 256ll * hB + lB, nB, xscale ? xscale[k_v[base + g + 8]] : 1.f);
                     }
+                }
+            } else if (NWB > 4 && !U8 && tc4 == 2) {
+                // Wide block: every warp of the block takes (tile, k-range) items.
+                // S k-splits a tile so that ntile * S fills the warps.
+                const int rw = rtid >> 5, rl = rtid & 31, g = rl >> 2;
+                const int ntile = (nc + 15) >> 4, nk = dim >> 7;
+                int S = 1;
+                while (S * 2 * ntile <= NWB && nk % (S * 2) == 0) S <<= 1;
+                const int nkc = nk / S;
+                for (int it = rw; it < ntile * S; it += NWB) {
+                    const int base = (it / S) * 16, k0 = (it % S) * nkc;
+                    int hA, nA, lA, hB, nB, lB;
+                    float sA = 1.f, sB = 1.f;
+                    if (S == 1 && xscale && (rl & 3) == 0) {
+                        if (base + g < nc)
+                            asm volatile("ld.global.nc.f32 %0, [%1];" : "=f"(sA) : "l"(xscale + k_v[base + g]));
+                        if (base + g + 8 < nc)
+                            asm volatile("ld.global.nc.f32 %0, [%1];" : "=f"(sB) : "l"(xscale + k_v[base + g + 8]));
+                    }
+                    tc8_part<CFG>(reinterpret_cast<const unsigned char*>(X), dim, qrow, qbstride,
+                                  k_v, base, nc, rl, k0, nkc, hA, nA, lA, hB, nB, lB);
+                    if ((rl & 3) == 0) {
+                        if (S == 1) {
+                            if (base + g < nc)     finish(base + g, 256ll * hA + lA, nA, sA);
+                            if (base + g + 8 < nc) finish(base + g + 8, 256ll * hB + lB, nB, sB);
+                        } else {
+                            if (base + g < nc) {
+                                atomicAdd(&s_acc[0][base + g], hA); atomicAdd(&s_acc[1][base + g], nA);
+                                atomicAdd(&s_acc[2][base + g], lA);
+                            }
+                            if (base + g + 8 < nc) {
+                                atomicAdd(&s_acc[0][base + g + 8], hB); atomicAdd(&s_acc[1][base + g + 8], nB);
+                                atomicAdd(&s_acc[2][base + g + 8], lB);
+                            }
+                        }
+                    }
+                }
+                if (S > 1) {
+                    __syncthreads();
+                    for (int i = rtid; i < nc; i += NWB * 32)
+                        finish(i, 256ll * s_acc[0][i] + s_acc[2][i], s_acc[1][i],
+                               xscale ? xscale[k_v[i]] : 1.f);
                 }
             } else if (tc4 == 2) {
                 for (int base = wid * 16; base < nc; base += (BLOCK / 32) * 16) {
                     int hA, nA, lA, hB, nB, lB;
+                    // The candidates' scales are requested before the tile so their
+                    // latency hides under it (volatile: ptxas keeps it ahead of the MMAs).
+                    const int g = l32 >> 2;
+                    float sA = 1.f, sB = 1.f;
+                    if (xscale && (l32 & 3) == 0) {
+                        if (base + g < nc)
+                            asm volatile("ld.global.nc.f32 %0, [%1];" : "=f"(sA) : "l"(xscale + k_v[base + g]));
+                        if (base + g + 8 < nc)
+                            asm volatile("ld.global.nc.f32 %0, [%1];" : "=f"(sB) : "l"(xscale + k_v[base + g + 8]));
+                    }
                     if (U8)
                         tc8b_tile(reinterpret_cast<const unsigned char*>(X), dim, qrow, qbstride,
                                   k_v, base, nc, l32, hA, nA, lA, hB, nB, lB);
                     else
-                        tc8_tile(reinterpret_cast<const unsigned char*>(X), dim, qrow, qbstride,
-                                 k_v, base, nc, l32, hA, nA, lA, hB, nB, lB);
+                        tc8_tile<CFG>(reinterpret_cast<const unsigned char*>(X), dim, qrow, qbstride,
+                                      k_v, base, nc, l32, hA, nA, lA, hB, nB, lB);
+                    const long long SA = 256ll * hA + lA, SB = 256ll * hB + lB;
                     if ((l32 & 3) == 0) {
-                        const int g = l32 >> 2;
-                        if (base + g < nc)     finish(base + g, 256ll * hA + lA, nA);
-                        if (base + g + 8 < nc) finish(base + g + 8, 256ll * hB + lB, nB);
+                        if (base + g < nc)     finish(base + g, SA, nA, sA);
+                        if (base + g + 8 < nc) finish(base + g + 8, SB, nB, sB);
                     }
                 }
             } else {
@@ -1403,7 +1793,8 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                             const int idx = base + 2 * l32 + h;
                             if (idx >= nc) continue;
                             const int* rr = r + 4 * h;
-                            finish(idx, 256ll * rr[0] + 16ll * rr[1] + (long long)rr[2], rr[3]);
+                            finish(idx, 256ll * rr[0] + 16ll * rr[1] + (long long)rr[2], rr[3],
+                                   xscale ? xscale[k_v[idx]] : 1.f);
                         }
                     }
                 }
@@ -1432,7 +1823,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                             d = p_d[nidx];
                             state = (int)p_claim[nidx];
                         }
-                        if (HcE > 0 && slot < 0 && lane == 0) TRACE_EV(TR_PFAIL, v, 0.f, ctr[0], 0);
+                        if (HcE > 0 && slot < 0 && lane == 0) TRACE_EV(TR_PFAIL, v, 0.f, s_c0, 0);
                         // Another branch owns this node, published or not. In
                         // exclusive mode that is the claim and the node is left
                         // to them; a reserved slot counts the same way, which is
@@ -1440,7 +1831,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                         const bool others = (slot >= 0) && (state != CACHE_MINE);
                         if (exclusive && others) {
                             if (lane == 0) atomicAdd(&ctr[4], 1);
-                            if (lane == 0) TRACE_EV(TR_REFUSE, v, 0.f, ctr[0], state);
+                            if (lane == 0) TRACE_EV(TR_REFUSE, v, 0.f, s_c0, state);
                         } else if (d == FLT_MAX) {               // not cached yet
                             // Decide from the code before paying for the vector:
                             // a candidate the estimate puts beyond the queue's
@@ -1481,12 +1872,12 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                                         atomicAdd(&ctr[5], 1);
                                     }
                                     atomicAdd(&ctr[1], 1);
-                                    TRACE_EV(TR_EVAL, v, d, ctr[0], 0);
+                                    TRACE_EV(TR_EVAL, v, d, s_c0, 0);
                                 }
                             }
                         } else if (lane == 0) {
                             atomicAdd(&ctr[4], 1);
-                            TRACE_EV(TR_READ, v, d, ctr[0], 0);
+                            TRACE_EV(TR_READ, v, d, s_c0, 0);
                         }
                         const bool taken = exclusive && others;
                         if (lane == 0 && taken) atomicAdd(&s_cov, 1);
@@ -1534,7 +1925,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
                 const bool unclaimed = (H == 1) && (Hc == 0 || p_slot[tid] < 0);
                 if (keep && unclaimed && in_list(s_id, L, kv)) {
                     keep = false; atomicAdd(&ctr[7], 1);
-                    TRACE_EV(TR_DUPLIST, kv, kd, ctr[0], 0);
+                    TRACE_EV(TR_DUPLIST, kv, kd, s_c0, 0);
                 }
             }
             if (tid == 0) s_nkeep = 0;
@@ -1545,11 +1936,22 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
             if (tid < psort) { c_id[tid] = -1; c_d[tid] = FLT_MAX; c_l[tid] = 0; }
             __syncthreads();
             if (keep) { c_id[pos] = kv; c_d[pos] = kd; c_l[pos] = kl; }
-            if (tid == 0) { ctr[8] += s_nkeep; ctr[9] += 1; }
+            if (tid == 0) { s_c8 += s_nkeep; s_c9 += 1; }
             __syncthreads();
         }
         int msort = 2; while (msort < s_nkeep) msort <<= 1;
         if (msort > psort) msort = psort;
+        if (msort <= 128) {
+            // The same bitonic network in one warp's registers (element
+            // r * 32 + lane in register r): one barrier instead of one per stage,
+            // and the same compare-exchange decisions.
+            if (tid < 32) {
+                if (msort <= 32)      warp_bitonic<1>(c_id, c_d, c_l, tid, msort);
+                else if (msort <= 64) warp_bitonic<2>(c_id, c_d, c_l, tid, msort);
+                else                  warp_bitonic<4>(c_id, c_d, c_l, tid, msort);
+            }
+            __syncthreads();
+        } else
         bitonic_sort(c_id, c_d, c_l, tid, msort);
 
         // Two sorted runs -> best L, one output slot per thread.
@@ -1610,6 +2012,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
     for (int i = tid; i < L; i += BLOCK) {
         qid[i] = s_id[i]; qd[i] = s_d[i]; qe[i] = s_e[i]; ql[i] = s_l[i];
     }
+    if (tid == 0) { ctr[0] = s_c0; ctr[8] = s_c8; ctr[9] = s_c9; }
 }
 
 template <int TEAM, typename XT>
@@ -1637,11 +2040,1205 @@ void advance_kernel(const XT* __restrict__ X,
 // arm's 12 blocks (40 registers) its tile state spills to the stack, and at 8
 // blocks (64 registers) the search runs 12-36% faster on an A100 while the
 // CUDA-core nib4 path is fastest at 12. So it is its own instantiation.
-#ifndef TC_RESIDENT
-#define TC_RESIDENT 8
-#endif
-template <int TEAM, typename XT>
-__global__ __launch_bounds__(BLOCK, TC_RESIDENT)
+
+// ---- r5: helpers for the fast control loops ----
+// Warp bitonic of n (power of two, <= 32*E) slots of which the first nvalid hold
+// candidates (src), the rest padding (-1, FLT_MAX, 0); sorted result to dst.
+// The same network as warp_bitonic / bitonic_sort, so the same total order.
+template <int E>
+__device__ __forceinline__ void warp_bitonic_to(const int* s_idp, const float* s_dp, const unsigned char* s_lp,
+                                                int* o_id, float* o_d, unsigned char* o_l,
+                                                int lane, int nvalid, int n) {
+    float d[E]; int id[E]; int l[E];
+    #pragma unroll
+    for (int r = 0; r < E; ++r) {
+        const int i = r * 32 + lane;
+        d[r] = FLT_MAX; id[r] = -1; l[r] = 0;
+        if (i < nvalid) { d[r] = s_dp[i]; id[r] = s_idp[i]; l[r] = s_lp[i]; }
+    }
+    for (int k = 2; k <= n; k <<= 1)
+        for (int s = k >> 1; s > 0; s >>= 1) {
+            if (s >= 32) {
+#define R5_CSW(R, R2)                                                                   \
+                {                                                                       \
+                    const bool asc = ((((R) * 32 + lane) & k) == 0);                    \
+                    const bool sw = asc ? lt(d[R2], id[R2], d[R], id[R]) : lt(d[R], id[R], d[R2], id[R2]); \
+                    if (sw) {                                                           \
+                        float td = d[R]; d[R] = d[R2]; d[R2] = td;                      \
+                        int ti = id[R]; id[R] = id[R2]; id[R2] = ti;                    \
+                        int tl = l[R]; l[R] = l[R2]; l[R2] = tl;                        \
+                    }                                                                   \
+                }
+                if constexpr (E == 2) { R5_CSW(0, 1) }
+                if constexpr (E == 4) {
+                    if (s == 32) { R5_CSW(0, 1) R5_CSW(2, 3) }
+                    else         { R5_CSW(0, 2) R5_CSW(1, 3) }
+                }
+#undef R5_CSW
+            } else {
+                #pragma unroll
+                for (int r = 0; r < E; ++r) {
+                    const float od = __shfl_xor_sync(0xffffffffu, d[r], s);
+                    const int oid = __shfl_xor_sync(0xffffffffu, id[r], s);
+                    const int ol = __shfl_xor_sync(0xffffffffu, l[r], s);
+                    const int i = r * 32 + lane;
+                    const bool wantmin = (((i & k) == 0) == ((i & s) == 0));
+                    const bool take = wantmin ? lt(od, oid, d[r], id[r]) : lt(d[r], id[r], od, oid);
+                    if (take) { d[r] = od; id[r] = oid; l[r] = ol; }
+                }
+            }
+        }
+    #pragma unroll
+    for (int r = 0; r < E; ++r) {
+        const int i = r * 32 + lane;
+        if (i < n) { o_d[i] = d[r]; o_id[i] = id[r]; o_l[i] = (unsigned char)l[r]; }
+    }
+}
+// Cache probe + visited insert for one neighbour v, the first probe of both
+// tables read together and both claims issued together (r4_conc R4_FUSE); only
+// a collision walks on. Same per-table operations and results as cache_slot()
+// followed by hash_insert().
+__device__ __forceinline__ void r5_probe2(int* cid, int Hc, int* vis, int H, int v, int cache_epoch, int* fail,
+                                          int& slot, int& state, int& isnew) {
+    const unsigned hpos = 2654435761u * (unsigned)v;
+    slot = -1; state = CACHE_MINE; isnew = 1;
+    const unsigned cpos = Hc > 0 ? (hpos & (unsigned)(Hc - 1)) : 0u;
+    const unsigned vpos = H > 1 ? (hpos & (unsigned)(H - 1)) : 0u;
+    int ccur = 0, vcur = 0;
+    if (Hc > 0) ccur = ((volatile int*)cid)[cpos];
+    if (H > 1) vcur = vis[vpos];
+    const int ready = ((cache_epoch & CEPOCH_MASK) << CKEY_BITS) | (v + 1);
+    const int resv = ready | CRESV;
+    int cres = 0; bool ccas = false;
+    if (Hc > 0) {
+        if (ccur == ready)      { state = CACHE_READY; slot = (int)cpos; cres = 1; }
+        else if (ccur == resv)  { state = CACHE_RESERVED; slot = (int)cpos; cres = 1; }
+        else if ((((unsigned)ccur >> CKEY_BITS) & CEPOCH_MASK) != (unsigned)(cache_epoch & CEPOCH_MASK)) ccas = true;
+        else cres = 2;
+    }
+    int vres = 1;
+    if (H > 1) {
+        if (vcur == 0) vres = 0;
+        else if (vcur == v + 1) isnew = 0;
+        else vres = 2;
+    }
+    int cold = 0, vold = 0;
+    if (ccas) cold = atomicCAS(&cid[cpos], ccur, resv);
+    if (H > 1 && vres == 0) vold = atomicCAS(&vis[vpos], 0, v + 1);
+    if (ccas) {
+        if (cold == ccur)       { state = CACHE_MINE; slot = (int)cpos; cres = 1; }
+        else if (cold == ready) { state = CACHE_READY; slot = (int)cpos; cres = 1; }
+        else if (cold == resv)  { state = CACHE_RESERVED; slot = (int)cpos; cres = 1; }
+        else cres = 2;
+    }
+    if (Hc > 0 && cres == 2) {
+        state = CACHE_MINE;
+        slot = cache_slot_from(cid, Hc, v, cache_epoch, &state, (cpos + 1) & (unsigned)(Hc - 1), 1);
+        if (slot < 0) state = CACHE_MINE;
+    }
+    if (H > 1 && vres == 0) {
+        if (vold == 0) isnew = 1;
+        else if (vold == v + 1) isnew = 0;
+        else vres = 2;
+    }
+    if (H > 1 && vres == 2)
+        isnew = hash_insert_from(vis, H, v, fail, (vpos + 1) & (unsigned)(H - 1), 1);
+}
+
+template <int TEAM, typename XT, bool TCK, int CFG = 0>
+__device__ __forceinline__ void advance_fast(const XT* __restrict__ X,
+                               const int*   __restrict__ G,
+                               const float* __restrict__ Qv,
+                               int* ids, float* dist, unsigned char* expd,
+                               unsigned char* lin, int* visited, int* counters,
+                               int dim, int D, int J, int L, int H,
+                               int metric, int delta, int max_expansions,
+                               int policy, int V, float stop_eps, int kstop,
+                               int* cache_id, float* cache_d, int Hc, float* bound,
+                               int cache_epoch,
+                               int exclusive, int stall_patience,
+                               float crowd_frac, const int* active,
+                               const int* __restrict__ codes,
+                               const float* __restrict__ alpha,
+                               const float* __restrict__ cmu,
+                               int cwords, float cmargin,
+                               const int* __restrict__ deg, int Dmax,
+                               const float* __restrict__ xscale, int tc4) {
+    // With `active`, the grid is a compacted list of the (query, branch) pairs
+    // still running rather than the full J x Q rectangle. Branches finish at
+    // very different times -- mean 5 expansions against a maximum of 25 -- so a
+    // rectangular grid keeps launching blocks that exit on their first test
+    // while the slowest block in flight holds its slot. Re-forming the grid
+    // between chunks is what chunked-prefill does for a batch of uneven
+    // requests, and the state here is already resumable, so it costs nothing
+    // but the launch.
+    const int flat = active ? active[blockIdx.x] : (int)(blockIdx.y * gridDim.x + blockIdx.x);
+    const int j = active ? (flat % J) : (int)blockIdx.x;
+    const int q = active ? (flat / J) : (int)blockIdx.y;
+    constexpr int NWB = TCK ? TcCfg<CFG>::NW : 4;          // warps in this block
+    const int rtid = threadIdx.x;
+    const int tid = (NWB == 4 || rtid < BLOCK) ? rtid : (1 << 29);   // helpers skip control loops
+    const int team = tid / TEAM, lane = tid % TEAM, nteams = BLOCK / TEAM;
+    const unsigned tmask = team_mask<TEAM>(tid);
+    // One dynamic block, carved to the L and D actually in use (see init_kernel).
+    // `Dmax` and not the row width D: with a per-node degree the adjacency
+    // matrix is as wide as the *widest* node, and sizing the candidate buffers
+    // to that width would charge every node for it.
+    extern __shared__ char smem[];
+    int nsort = 2; while (nsort < Dmax && nsort < MAXD) nsort <<= 1;
+    int*   s_id = (int*)smem;
+    int*   n_id = s_id + L;
+    int*   c_id = n_id + L;
+    float* s_d  = (float*)(c_id + nsort);
+    float* n_d  = s_d + L;
+    float* c_d  = n_d + L;
+    typedef typename QShared<XT>::T QT;
+    QT* sq      = (QT*)(c_d + nsort);
+    unsigned char* s_e = (unsigned char*)(sq + dim);
+    unsigned char* s_l = s_e + L;
+    unsigned char* n_e = s_l + L;
+    unsigned char* n_l = n_e + L;
+    unsigned char* c_l = n_l + L;
+    // Where the probe phase leaves what the teams need: the slot a neighbour
+    // hashed to, the distance already in it, and whether this block claimed it.
+    int*   p_slot = (int*)(c_l + nsort);
+    float* p_d    = (float*)(p_slot + nsort);
+    unsigned char* p_claim = (unsigned char*)(p_d + nsort);
+    // Tensor Core 4-bit path: the fresh candidates of one expansion and the
+    // query's 12-bit nibble rows, 16-byte aligned for the uint4 loads.
+    constexpr bool NIB4 = std::is_same<XT, nib4>::value;
+    const bool TC = NIB4 && TCK && tc4;   // compiled out of the CUDA-core instantiation
+    int* k_v = nullptr; int* k_nidx = nullptr; int* k_slot = nullptr; int* k_st = nullptr;
+    unsigned* qrow = nullptr;
+    const int qstride = (dim >> 3) + 16;            // words a row, padded off the banks
+    const int qbstride = (dim >> 2) + 8;            // int8 path: words a byte plane
+    if (TC) {
+        size_t off = (size_t)((p_claim + nsort) - (unsigned char*)smem);
+        off = (off + 15) & ~(size_t)15;
+        k_v = (int*)(smem + off);
+        k_nidx = k_v + nsort; k_slot = k_nidx + nsort; k_st = k_slot + nsort;
+        qrow = (unsigned*)(k_st + nsort);
+    }
+    __shared__ int s_nc;
+    __shared__ int s_acc[3][(NWB > 4) ? MAXD : 1];   // wide block: split-K partial sums
+    // agentC prefetch gate, using the residency of the TcCfg instance launched
+    constexpr bool pfc = TCK && std::is_same<XT, nib4>::value && ((PFC_CFG >> CFG) & 1);
+    bool pfon = false;
+    if constexpr (pfc) {
+        const long long nb = active ? (long long)gridDim.x : (long long)gridDim.x * gridDim.y;
+        const long long rmax = (long long)TcCfg<CFG>::RES * c_pfc_nsm;
+        const long long res = nb < rmax ? nb : rmax;
+        pfon = res * 64ll * (long long)(dim >> 1) <= (long long)PFC_MB * 1024 * 1024 && nb >= PFC_MINB;
+    }
+    __shared__ float s_tlo, s_tdel, s_tred[2][BLOCK / 32];
+    __shared__ unsigned long long s_tsum;
+    __shared__ int   s_slot, s_p, s_plin;
+    // 256 lineage bits, because lineage is a uint8 and V may be up to 256. This
+    // was one 32-bit word, which silently shifted out of range for V > 32 -- the
+    // measurements at V = 32 sat exactly on that boundary.
+    __shared__ unsigned s_retired[8];
+    // Stalling is a different signal from stop_eps: eps asks "is the frontier
+    // too far", this asks "has the answer stopped moving". A hard query keeps a
+    // close frontier for a long time without improving, and only this catches it.
+    __shared__ float s_best_k;
+    __shared__ int   s_stall;
+    // How much of an expansion landed on ground already covered -- this branch's
+    // own visited set, or a node another branch has claimed. The cache knows this
+    // for free, and it says "you are retreading" directly, where stop_eps can only
+    // ask "are you far". A branch whose neighbours are all already taken has
+    // nowhere to go, and spending its remaining budget is what makes the
+    // uncoordinated arm saturate.
+    __shared__ int s_nbr, s_cov, s_crowd_run;
+    __shared__ int s_nkeep;        // candidates that can still reach the queue
+
+    const size_t bid = (size_t)q * J + j;
+    int*  vis = visited  + bid * H;
+    int*  ctr = counters + bid * NCTR;
+    int*  qid = ids      + bid * L;
+    float* qd = dist     + bid * L;
+    unsigned char* qe = expd + bid * L;
+    unsigned char* ql = lin  + bid * L;
+    int*   cid = (Hc > 0) ? cache_id + (size_t)q * Hc : nullptr;
+    float* cdd = (Hc > 0) ? cache_d  + (size_t)q * Hc : nullptr;
+
+    for (int t = tid; t < dim; t += BLOCK) qstore(&sq[t], Qv[(size_t)q * dim + t]);
+    if (TC) {
+        // q ~= lo + del * qq, qq in 0..4095, stored as three nibble rows (high,
+        // mid, low) plus a row of ones; word w holds dimensions 8w..8w+7, low
+        // nibble first, exactly as the corpus codes are packed.
+        const int wid = tid >> 5, l32 = tid & 31;
+        float lo = FLT_MAX, hi = -FLT_MAX;
+        for (int t = tid; t < dim; t += BLOCK) {
+            const float x = Qv[(size_t)q * dim + t]; lo = fminf(lo, x); hi = fmaxf(hi, x);
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            lo = fminf(lo, __shfl_xor_sync(0xffffffffu, lo, o));
+            hi = fmaxf(hi, __shfl_xor_sync(0xffffffffu, hi, o));
+        }
+        if (l32 == 0 && wid < BLOCK / 32) { s_tred[0][wid] = lo; s_tred[1][wid] = hi; }
+        if (tid == 0) s_tsum = 0ull;
+        __syncthreads();
+        if (tid == 0) {
+            for (int w = 1; w < BLOCK / 32; ++w) { lo = fminf(lo, s_tred[0][w]); hi = fmaxf(hi, s_tred[1][w]); }
+            s_tlo = lo; s_tdel = (hi > lo) ? (hi - lo) / 4095.f : 1.f;
+        }
+        __syncthreads();
+        const float qlo = s_tlo, qinv = 1.f / s_tdel;
+        unsigned long long part = 0ull;
+        for (int w = tid; w < (dim >> 3); w += BLOCK) {
+            unsigned r0 = 0u, r1 = 0u, r2 = 0u;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float x = Qv[(size_t)q * dim + w * 8 + i];
+                const int qq = min(4095, max(0, __float2int_rn((x - qlo) * qinv)));
+                part += (unsigned)qq;
+                r0 |= (unsigned)(qq >> 8) << (4 * i);
+                r1 |= (unsigned)((qq >> 4) & 15) << (4 * i);
+                r2 |= (unsigned)(qq & 15) << (4 * i);
+            }
+            if (tc4 == 2) {
+                // byte planes: word 2w = even coordinates, 2w+1 = odd
+                unsigned h0 = 0u, h1 = 0u, l0 = 0u, l1 = 0u;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float x = Qv[(size_t)q * dim + w * 8 + i];
+                    const int qq = min(4095, max(0, __float2int_rn((x - qlo) * qinv)));
+                    const int sh = 8 * (i >> 1);
+                    if (i & 1) { h1 |= (unsigned)(qq >> 8) << sh; l1 |= (unsigned)(qq & 255) << sh; }
+                    else       { h0 |= (unsigned)(qq >> 8) << sh; l0 |= (unsigned)(qq & 255) << sh; }
+                }
+                qrow[0 * qbstride + 2 * w] = h0; qrow[0 * qbstride + 2 * w + 1] = h1;
+                qrow[1 * qbstride + 2 * w] = 0x01010101u; qrow[1 * qbstride + 2 * w + 1] = 0x01010101u;
+                qrow[2 * qbstride + 2 * w] = l0; qrow[2 * qbstride + 2 * w + 1] = l1;
+            } else {
+                qrow[0 * qstride + w] = r0; qrow[1 * qstride + w] = r1;
+                qrow[2 * qstride + w] = r2; qrow[3 * qstride + w] = 0x11111111u;
+            }
+        }
+        atomicAdd(&s_tsum, part);
+        __syncthreads();
+    }
+    // <q, mu> and sum(q) are the same for every candidate of this query, so the
+    // estimator needs them once rather than per neighbour.
+    __shared__ float s_qmu, s_qsum, s_rad;
+    if (tid == 0) { s_qmu = 0.f; s_qsum = 0.f; }
+    __syncthreads();
+    if (codes) {
+        float a = 0.f, b = 0.f;
+        for (int t = tid; t < dim; t += BLOCK) {
+            const float qt = Qv[(size_t)q * dim + t];
+            a += qt * cmu[t]; b += qt;
+        }
+        atomicAdd(&s_qmu, a); atomicAdd(&s_qsum, b);
+    }
+    __syncthreads();                       // s_qmu / s_qsum are read below
+    for (int i = tid; i < L; i += BLOCK) {
+        s_id[i] = qid[i]; s_d[i] = qd[i]; s_e[i] = qe[i]; s_l[i] = ql[i];
+    }
+    // Retirement is re-derived every call rather than stored: it is a function
+    // of the state, it is monotone, and a re-check costs no expansion.
+    for (int i = tid; i < 8; i += BLOCK) s_retired[i] = 0u;
+    if (tid == 0) { s_best_k = FLT_MAX; s_stall = 0; s_crowd_run = 0; }
+    // r4: the block's own counters 0, 8 and 9 live in shared memory for the call:
+    // only tid 0 of this block touches them, and a global read-modify-write on
+    // the step's critical path is an L2 round trip each.
+    __syncthreads();
+    if (exclusive == 1 && Hc > 0 && ctr[0] == 0) {   // claims at evaluation: claim the seeds first
+        claim_seeds(s_id, s_d, s_e, L, cid, cdd, Hc, cache_epoch, tid, ctr TRACE_ARGS);
+        __syncthreads();
+    }
+
+    // ======================================================================
+    // r4 fast control path (TC, tc4 == 2, POLICY_BEST or V <= 1).
+    // Same decisions and the same arithmetic as advance_body's TC path; only
+    // the control around them is restructured:
+    //  - 4 barriers a step (merge | probe+decide | gather | rank) instead of ~25
+    //  - parent select = ballot over the merge outputs (no tid0 scan), done in
+    //    the merge phase; queue double-buffered (no copy-back)
+    //  - deg[p] and the G row are loaded together; G kept in a register; the
+    //    cache probe and the visited/fresh decision are one phase
+    //  - keep-compaction folded into the producers (cached hits, finish);
+    //    bitonic sort replaced by an exact rank sort of the kept candidates
+    //  - counters in registers / shared, flushed once at exit
+    //  - the shared bound is prefetched one phase ahead (min with own radius
+    //    makes this equal to reading it at select time, up to other blocks'
+    //    racing updates, which were never ordered anyway)
+    // ======================================================================
+    {
+    const int wid = tid >> 5, l32 = tid & 31;
+    const unsigned lt_mask = (1u << l32) - 1u;
+    const int kr = (kstop < L) ? kstop : L;
+    const bool early = (stop_eps >= 0.f);
+    int*   c2_id = p_slot;
+    float* c2_d  = p_d;
+    unsigned char* c2_l = p_claim;
+    __shared__ int s_first;
+    __shared__ float s_gb;
+    int nexp = ctr[0];
+    int c1 = 0, c4 = 0, c5 = 0, c8 = 0, c9 = 0, c10 = 0;
+    float best_k = FLT_MAX; int stall = 0;
+    auto warp_append = [&](bool pred, int* counter) -> int {
+        const unsigned b = __ballot_sync(0xffffffffu, pred);
+        int basep = 0;
+        if (b) {
+            const int leader = __ffs(b) - 1;
+            if (l32 == leader) basep = atomicAdd(counter, __popc(b));
+            basep = __shfl_sync(0xffffffffu, basep, leader);
+        }
+        return basep + __popc(b & lt_mask);
+    };
+    auto not_retired = [&](unsigned li) -> bool { return !(s_retired[li >> 5] & (1u << (li & 31))); };
+    // initial select scan over the loaded queue
+    if (tid == 0) {
+        s_first = L; s_nc = 0; s_nkeep = 0; s_nbr = 0; s_cov = 0;
+        s_gb = (bound && early) ? ((volatile float*)bound)[q] : FLT_MAX;
+    }
+    if constexpr (TcCfg<CFG>::NW > 4)
+        for (int i = rtid; i < MAXD; i += TcCfg<CFG>::NW * 32) { s_acc[0][i] = 0; s_acc[1][i] = 0; s_acc[2][i] = 0; }
+    __syncthreads();
+    for (int ob = 0; ob < L; ob += BLOCK) {
+        const int o = ob + tid;
+        bool pr = false;
+        if (o < L) pr = s_id[o] >= 0 && s_e[o] == 0 && not_retired(s_l[o]);
+        const unsigned b = __ballot_sync(0xffffffffu, pr);
+        if (b && l32 == 0) atomicMin(&s_first, ob + wid * 32 + __ffs(b) - 1);
+    }
+    __syncthreads();
+    int step = 0;
+    while (true) {
+        // ---- decide (uniform: shared values read after a barrier) ----
+        if (step >= delta) break;
+        if (nexp >= max_expansions) break;
+        int slot = s_first;
+        if (slot >= L) slot = -1;
+        else if (early) {
+            float radius = (kr > 0 && s_id[kr - 1] >= 0) ? s_d[kr - 1] : FLT_MAX;
+            if (bound) { const float gb = s_gb; if (gb < radius) radius = gb; }
+            const float limit = (radius == FLT_MAX) ? FLT_MAX : (radius >= 0.f ? radius * (1.f + stop_eps) : radius * (1.f - stop_eps));
+            if (!(s_d[slot] <= limit)) slot = -1;
+        }
+        if (slot < 0) { if (tid == 0) ctr[3] = 1; break; }
+        const int p = s_id[slot];
+        const unsigned char plin = s_l[slot];
+        nexp += 1;
+        if (tid == 0) { s_e[slot] = 1; TRACE_EV(TR_EXPAND, p, s_d[slot], nexp, slot); }
+        const float worst = (s_id[L - 1] >= 0) ? s_d[L - 1] : FLT_MAX;
+
+        // ---- phase A: G row + deg together, cache probe, visited, decide ----
+        int dp = D, v = -1;
+        if (tid < D) v = __ldg(G + (size_t)p * D + tid);
+        if (deg) dp = __ldg(deg + p);
+        float gbn = FLT_MAX;
+        if (tid == 0 && bound && early) gbn = ((volatile float*)bound)[q];   // consumed next step
+        if (tid >= dp) v = -1;
+        int psort = 2; while (psort < dp && psort < MAXD) psort <<= 1;
+        const bool isv = v >= 0;
+        int slotc = -1, state = CACHE_MINE;
+        float dd = FLT_MAX;
+        bool isnew = isv;
+        if (isv) {
+            int nw = 1;
+            r5_probe2(cid, Hc, vis, H, v, cache_epoch, &ctr[2], slotc, state, nw);
+            isnew = nw != 0;
+            if (Hc > 0) {
+                if (slotc >= 0 && state == CACHE_READY) dd = ((volatile float*)cdd)[slotc];
+                if (pfc && pfon && (slotc < 0 || state == CACHE_MINE))
+                    pfc_row(reinterpret_cast<const unsigned char*>(X) + (size_t)v * (dim >> 1), dim >> 1);
+            }
+        }
+        if (isnew && pfc && pfon && Hc <= 0)
+            pfc_row(reinterpret_cast<const unsigned char*>(X) + (size_t)v * (dim >> 1), dim >> 1);
+        const bool others = (slotc >= 0) && (state != CACHE_MINE);
+        const bool excl = isnew && exclusive && others;
+        const bool fresh = isnew && !excl && dd == FLT_MAX;
+        const bool cached = isnew && !excl && dd != FLT_MAX;
+        if (isnew && Hc > 0 && slotc < 0) TRACE_EV(TR_PFAIL, v, 0.f, nexp, 0);
+        if (excl) TRACE_EV(TR_REFUSE, v, 0.f, nexp, state);
+        if (cached) TRACE_EV(TR_READ, v, dd, nexp, 0);
+        c4 += (int)excl + (int)cached;
+        c10 += (int)(Hc > 0 && isv);              // claim-table lookups
+        const bool keepc = cached && (worst == FLT_MAX || dd <= worst);
+        {
+            const int kf = warp_append(fresh, &s_nc);
+            if (fresh) { k_v[kf] = v; k_slot[kf] = slotc; k_st[kf] = state; }
+            const int kk = warp_append(keepc, &s_nkeep);
+            if (keepc) { c_id[kk] = v; c_d[kk] = dd; c_l[kk] = plin; }
+        }
+        if (crowd_frac > 0.f) {
+            const unsigned bn = __ballot_sync(0xffffffffu, isv);
+            const unsigned bc = __ballot_sync(0xffffffffu, (isv && !isnew) || excl);
+            if (l32 == 0) { if (bn) atomicAdd(&s_nbr, __popc(bn)); if (bc) atomicAdd(&s_cov, __popc(bc)); }
+        }
+        __syncthreads();
+
+        // ---- gather + MMA + finish (publish, keep-append) ----
+        {
+            const int nc = s_nc;
+            const float qlo = s_tlo, qdel = s_tdel;
+            const long long qsum8 = 8ll * (long long)s_tsum;
+            if constexpr (TcCfg<CFG>::NW > 4) {
+                // r5 wide block: every warp of the block takes (tile, k-range) items
+                // (r4_conc cfg3 split-K, exact integer partial sums); finish and
+                // keep-append as below, lane = rtid & 31.
+                constexpr int NWW = TcCfg<CFG>::NW;
+                const int rw = rtid >> 5, rl = rtid & 31, g = rl >> 2;
+                const unsigned rlt = (1u << rl) - 1u;
+                auto wapp = [&](bool pred) -> int {
+                    const unsigned b = __ballot_sync(0xffffffffu, pred);
+                    int basep = 0;
+                    if (b) {
+                        const int leader = __ffs(b) - 1;
+                        if (rl == leader) basep = atomicAdd(&s_nkeep, __popc(b));
+                        basep = __shfl_sync(0xffffffffu, basep, leader);
+                    }
+                    return basep + __popc(b & rlt);
+                };
+                auto fin = [&](bool ok, int idx, long long Sx, long long sn_raw, float xsv) {
+                    float dv = FLT_MAX; int vv = -1, sl = -1; bool pub = false;
+                    if (ok) {
+                        const long long sn = sn_raw - 8ll * dim;
+                        const float acc = qlo * (float)sn + qdel * (float)(Sx - qsum8);
+                        dv = 1.f - xsv * acc; vv = k_v[idx];
+                        sl = k_slot[idx]; pub = sl >= 0 && k_st[idx] == CACHE_MINE;
+                    }
+                    if (pub) cache_publish(cid, cdd, sl, vv, cache_epoch, dv);
+                    c5 += (int)pub; c1 += (int)ok;
+                    if (ok) TRACE_EV(TR_EVAL, vv, dv, nexp, 0);
+                    bool kk = ok && (worst == FLT_MAX || dv <= worst);
+                    if (kk && H == 1 && sl < 0 && in_list(s_id, L, vv)) {
+                        kk = false; atomicAdd(&ctr[7], 1); TRACE_EV(TR_DUPLIST, vv, dv, nexp, 0);
+                    }
+                    const int pk = wapp(kk);
+                    if (kk) { c_id[pk] = vv; c_d[pk] = dv; c_l[pk] = plin; }
+                };
+                const int ntile = (nc + 15) >> 4, nk = dim >> 7;
+                int S = 1;
+                while (S * 2 * ntile <= NWW && nk % (S * 2) == 0) S <<= 1;
+                const int nkc = nk / S;
+                for (int it = rw; it < ntile * S; it += NWW) {
+                    const int base = (it / S) * 16, k0 = (it % S) * nkc;
+                    int hA, nA, lA, hB, nB, lB;
+                    float sA = 1.f, sB = 1.f;
+                    if (S == 1 && xscale && (rl & 3) == 0) {
+                        if (base + g < nc)
+                            asm volatile("ld.global.nc.f32 %0, [%1];" : "=f"(sA) : "l"(xscale + k_v[base + g]));
+                        if (base + g + 8 < nc)
+                            asm volatile("ld.global.nc.f32 %0, [%1];" : "=f"(sB) : "l"(xscale + k_v[base + g + 8]));
+                    }
+                    tc8_part<CFG>(reinterpret_cast<const unsigned char*>(X), dim, qrow, qbstride,
+                                  k_v, base, nc, rl, k0, nkc, hA, nA, lA, hB, nB, lB);
+                    const bool okA = (rl & 3) == 0 && base + g < nc;
+                    const bool okB = (rl & 3) == 0 && base + g + 8 < nc;
+                    if (S == 1) {
+                        fin(okA, base + g, 256ll * hA + lA, nA, sA);
+                        fin(okB, base + g + 8, 256ll * hB + lB, nB, sB);
+                    } else {
+                        if (okA) { atomicAdd(&s_acc[0][base + g], hA); atomicAdd(&s_acc[1][base + g], nA); atomicAdd(&s_acc[2][base + g], lA); }
+                        if (okB) { atomicAdd(&s_acc[0][base + g + 8], hB); atomicAdd(&s_acc[1][base + g + 8], nB); atomicAdd(&s_acc[2][base + g + 8], lB); }
+                    }
+                }
+                if (S > 1) {
+                    __syncthreads();
+                    for (int i0 = rw * 32; i0 < nc; i0 += NWW * 32) {
+                        const int i = i0 + rl;
+                        const bool ok = i < nc;
+                        long long Sx = 0, snx = 0; float xsv = 1.f;
+                        if (ok) {
+                            Sx = 256ll * s_acc[0][i] + s_acc[2][i]; snx = s_acc[1][i];
+                            xsv = xscale ? xscale[k_v[i]] : 1.f;
+                            s_acc[0][i] = 0; s_acc[1][i] = 0; s_acc[2][i] = 0;   // ready for the next step
+                        }
+                        fin(ok, i, Sx, snx, xsv);
+                    }
+                }
+            } else
+            for (int base = wid * 16; base < nc; base += (BLOCK / 32) * 16) {
+                int hA, nA, lA, hB, nB, lB;
+                const int g = l32 >> 2;
+                float sA = 1.f, sB = 1.f;
+                if (xscale && (l32 & 3) == 0) {
+                    if (base + g < nc)
+                        asm volatile("ld.global.nc.f32 %0, [%1];" : "=f"(sA) : "l"(xscale + k_v[base + g]));
+                    if (base + g + 8 < nc)
+                        asm volatile("ld.global.nc.f32 %0, [%1];" : "=f"(sB) : "l"(xscale + k_v[base + g + 8]));
+                }
+                tc8_tile<CFG>(reinterpret_cast<const unsigned char*>(X), dim, qrow, qbstride,
+                              k_v, base, nc, l32, hA, nA, lA, hB, nB, lB);
+                const long long SA = 256ll * hA + lA, SB = 256ll * hB + lB;
+                const bool okA = (l32 & 3) == 0 && base + g < nc;
+                const bool okB = (l32 & 3) == 0 && base + g + 8 < nc;
+                float dA = FLT_MAX, dB = FLT_MAX;
+                int vA = -1, vB = -1;
+                bool pubA = false, pubB = false;
+                int slA = -1, slB = -1;
+                if (okA) {
+                    const long long sn = (long long)nA - 8ll * dim;
+                    const float acc = qlo * (float)sn + qdel * (float)(SA - qsum8);
+                    dA = 1.f - sA * acc; vA = k_v[base + g];
+                    slA = k_slot[base + g]; pubA = slA >= 0 && k_st[base + g] == CACHE_MINE;
+                }
+                if (okB) {
+                    const long long sn = (long long)nB - 8ll * dim;
+                    const float acc = qlo * (float)sn + qdel * (float)(SB - qsum8);
+                    dB = 1.f - sB * acc; vB = k_v[base + g + 8];
+                    slB = k_slot[base + g + 8]; pubB = slB >= 0 && k_st[base + g + 8] == CACHE_MINE;
+                }
+                if (pubA || pubB) {
+                    // cache_publish, both slots under one fence: each distance is
+                    // still visible before its key.
+                    if (pubA) ((volatile float*)cdd)[slA] = dA;
+                    if (pubB) ((volatile float*)cdd)[slB] = dB;
+                    __threadfence();
+                    if (pubA) ((volatile int*)cid)[slA] = ((cache_epoch & CEPOCH_MASK) << CKEY_BITS) | (vA + 1);
+                    if (pubB) ((volatile int*)cid)[slB] = ((cache_epoch & CEPOCH_MASK) << CKEY_BITS) | (vB + 1);
+                }
+                c5 += (int)pubA + (int)pubB; c1 += (int)okA + (int)okB;
+                if (okA) TRACE_EV(TR_EVAL, vA, dA, nexp, 0);
+                if (okB) TRACE_EV(TR_EVAL, vB, dB, nexp, 0);
+                bool kA = okA && (worst == FLT_MAX || dA <= worst);
+                bool kB = okB && (worst == FLT_MAX || dB <= worst);
+                // duplicate-safe lists (see in_list): with H == 1 a candidate queued
+                // without a successful claim is checked against the list
+                if (kA && H == 1 && slA < 0 && in_list(s_id, L, vA)) {
+                    kA = false; atomicAdd(&ctr[7], 1); TRACE_EV(TR_DUPLIST, vA, dA, nexp, 0);
+                }
+                if (kB && H == 1 && slB < 0 && in_list(s_id, L, vB)) {
+                    kB = false; atomicAdd(&ctr[7], 1); TRACE_EV(TR_DUPLIST, vB, dB, nexp, 0);
+                }
+                const int pa = warp_append(kA, &s_nkeep);
+                const int pb = warp_append(kB, &s_nkeep);
+                if (kA) { c_id[pa] = vA; c_d[pa] = dA; c_l[pa] = plin; }
+                if (kB) { c_id[pb] = vB; c_d[pb] = dB; c_l[pb] = plin; }
+            }
+        }
+        __syncthreads();
+
+        // ---- rank sort of the kept candidates into c2 ----
+        const int nkeep = s_nkeep;
+        int msort = 2; while (msort < nkeep) msort <<= 1;
+        if (msort > psort) msort = psort;
+        if (CFG == 2 && msort <= 128) {
+            if (tid < 32) {
+                if (msort <= 32)      warp_bitonic_to<1>(c_id, c_d, c_l, c2_id, c2_d, c2_l, tid, nkeep, msort);
+                else if (msort <= 64) warp_bitonic_to<2>(c_id, c_d, c_l, c2_id, c2_d, c2_l, tid, nkeep, msort);
+                else                  warp_bitonic_to<4>(c_id, c_d, c_l, c2_id, c2_d, c2_l, tid, nkeep, msort);
+            }
+        } else
+        if (tid < nkeep) {
+            const float md = c_d[tid]; const int mi = c_id[tid]; const unsigned char ml = c_l[tid];
+            int r = 0;
+            for (int jx = 0; jx < nkeep; ++jx) {
+                const float od = c_d[jx]; const int oi = c_id[jx];
+                r += (od < md) || (od == md && (oi < mi || (oi == mi && jx < tid)));
+            }
+            c2_id[r] = mi; c2_d[r] = md; c2_l[r] = ml;
+        } else if (tid < msort) {
+            c2_id[tid] = -1; c2_d[tid] = FLT_MAX; c2_l[tid] = 0;
+        }
+        if (tid == 0) {
+            c8 += nkeep; c9 += 1;
+            s_nc = 0; s_first = L;
+            if (bound && early) s_gb = gbn;
+            if (crowd_frac > 0.f) {
+                const float cov = (s_nbr > 0) ? ((float)s_cov / (float)s_nbr) : 0.f;
+                if (cov >= crowd_frac) {
+                    if (++s_crowd_run >= 2) {
+                        const unsigned li = (unsigned)plin;
+                        s_retired[li >> 5] |= (1u << (li & 31));
+                        ctr[7] += 1;
+                        s_crowd_run = 0;
+                    }
+                } else {
+                    s_crowd_run = 0;
+                }
+            }
+        }
+        __syncthreads();
+
+        // ---- merge-path (unchanged) + next-parent ballot ----
+        for (int ob = 0; ob < L; ob += BLOCK) {
+            const int o = ob + tid;
+            bool pr = false;
+            if (o < L) {
+                int lo = max(0, o - msort), hi = min(o, L);
+                while (lo < hi) {
+                    const int i = (lo + hi) >> 1, jj = o - i;
+                    if (jj > 0 && !lt(c2_d[jj - 1], c2_id[jj - 1], s_d[i], s_id[i])) lo = i + 1;
+                    else                                                           hi = i;
+                }
+                const int i = lo, jj = o - i;
+                const bool takeA = (jj >= msort) ||
+                                   (i < L && lt(s_d[i], s_id[i], c2_d[jj], c2_id[jj]));
+                int oid; float od; unsigned char oe, ol;
+                if (takeA) { oid = s_id[i]; od = s_d[i]; oe = s_e[i]; ol = s_l[i]; }
+                else       { oid = c2_id[jj]; od = c2_d[jj]; oe = 0; ol = c2_l[jj]; }
+                if (oid < 0) { od = FLT_MAX; oe = 1; ol = 0; }
+                n_id[o] = oid; n_d[o] = od; n_e[o] = oe; n_l[o] = ol;
+                pr = oid >= 0 && oe == 0 && not_retired(ol);
+            }
+            const unsigned b = __ballot_sync(0xffffffffu, pr);
+            if (b && l32 == 0) atomicMin(&s_first, ob + wid * 32 + __ffs(b) - 1);
+        }
+        if (tid == 0) { s_nkeep = 0; s_nbr = 0; s_cov = 0; }
+        __syncthreads();
+        { int* t1 = s_id; s_id = n_id; n_id = t1; }
+        { float* t2 = s_d; s_d = n_d; n_d = t2; }
+        { unsigned char* t3 = s_e; s_e = n_e; n_e = t3; }
+        { unsigned char* t4 = s_l; s_l = n_l; n_l = t4; }
+        if (bound && tid == 0) {
+            if (kr > 0 && s_id[kr - 1] >= 0) bound_min(bound + q, s_d[kr - 1]);
+        }
+        step += 1;
+        if (stall_patience > 0) {
+            const float bk = (kr > 0 && s_id[kr - 1] >= 0) ? s_d[kr - 1] : FLT_MAX;
+            if (bk < best_k) { best_k = bk; stall = 0; } else { stall += 1; }
+            if (stall >= stall_patience) { if (tid == 0) ctr[6] = 1; break; }
+        }
+    }
+    // counters, once
+    if (tid == 0) { ctr[0] = nexp; ctr[8] += c8; ctr[9] += c9; }
+    c1 = __reduce_add_sync(0xffffffffu, c1);
+    c4 = __reduce_add_sync(0xffffffffu, c4);
+    c5 = __reduce_add_sync(0xffffffffu, c5);
+    c10 = __reduce_add_sync(0xffffffffu, c10);
+    if ((rtid & 31) == 0) {
+        if (c10) atomicAdd(&ctr[10], c10);
+        if (c1) atomicAdd(&ctr[1], c1);
+        if (c4) atomicAdd(&ctr[4], c4);
+        if (c5) atomicAdd(&ctr[5], c5);
+    }
+    for (int i = tid; i < L; i += BLOCK) {
+        qid[i] = s_id[i]; qd[i] = s_d[i]; qe[i] = s_e[i]; ql[i] = s_l[i];
+    }
+    }
+}
+
+template <int TEAM, typename XT, bool TCK, int CFG = 0>
+__device__ __forceinline__ void advance_fast0(const XT* __restrict__ X,
+                               const int*   __restrict__ G,
+                               const float* __restrict__ Qv,
+                               int* ids, float* dist, unsigned char* expd,
+                               unsigned char* lin, int* visited, int* counters,
+                               int dim, int D, int J, int L, int H,
+                               int metric, int delta, int max_expansions,
+                               int policy, int V, float stop_eps, int kstop,
+                               int* cache_id, float* cache_d, int Hc, float* bound,
+                               int cache_epoch,
+                               int exclusive, int stall_patience,
+                               float crowd_frac, const int* active,
+                               const int* __restrict__ codes,
+                               const float* __restrict__ alpha,
+                               const float* __restrict__ cmu,
+                               int cwords, float cmargin,
+                               const int* __restrict__ deg, int Dmax,
+                               const float* __restrict__ xscale, int tc4) {
+    // With `active`, the grid is a compacted list of the (query, branch) pairs
+    // still running rather than the full J x Q rectangle. Branches finish at
+    // very different times -- mean 5 expansions against a maximum of 25 -- so a
+    // rectangular grid keeps launching blocks that exit on their first test
+    // while the slowest block in flight holds its slot. Re-forming the grid
+    // between chunks is what chunked-prefill does for a batch of uneven
+    // requests, and the state here is already resumable, so it costs nothing
+    // but the launch.
+    const int flat = active ? active[blockIdx.x] : (int)(blockIdx.y * gridDim.x + blockIdx.x);
+    const int j = active ? (flat % J) : (int)blockIdx.x;
+    const int q = active ? (flat / J) : (int)blockIdx.y;
+    constexpr int NWB = TCK ? TcCfg<CFG>::NW : 4;          // warps in this block
+    const int rtid = threadIdx.x;
+    const int tid = (NWB == 4 || rtid < BLOCK) ? rtid : (1 << 29);   // helpers skip control loops
+    const int team = tid / TEAM, lane = tid % TEAM, nteams = BLOCK / TEAM;
+    const unsigned tmask = team_mask<TEAM>(tid);
+    // One dynamic block, carved to the L and D actually in use (see init_kernel).
+    // `Dmax` and not the row width D: with a per-node degree the adjacency
+    // matrix is as wide as the *widest* node, and sizing the candidate buffers
+    // to that width would charge every node for it.
+    extern __shared__ char smem[];
+    int nsort = 2; while (nsort < Dmax && nsort < MAXD) nsort <<= 1;
+    int*   s_id = (int*)smem;
+    int*   n_id = s_id + L;
+    int*   c_id = n_id + L;
+    float* s_d  = (float*)(c_id + nsort);
+    float* n_d  = s_d + L;
+    float* c_d  = n_d + L;
+    typedef typename QShared<XT>::T QT;
+    QT* sq      = (QT*)(c_d + nsort);
+    unsigned char* s_e = (unsigned char*)(sq + dim);
+    unsigned char* s_l = s_e + L;
+    unsigned char* n_e = s_l + L;
+    unsigned char* n_l = n_e + L;
+    unsigned char* c_l = n_l + L;
+    // Where the probe phase leaves what the teams need: the slot a neighbour
+    // hashed to, the distance already in it, and whether this block claimed it.
+    int*   p_slot = (int*)(c_l + nsort);
+    float* p_d    = (float*)(p_slot + nsort);
+    unsigned char* p_claim = (unsigned char*)(p_d + nsort);
+    // Tensor Core 4-bit path: the fresh candidates of one expansion and the
+    // query's 12-bit nibble rows, 16-byte aligned for the uint4 loads.
+    constexpr bool NIB4 = std::is_same<XT, nib4>::value;
+    const bool TC = NIB4 && TCK && tc4;   // compiled out of the CUDA-core instantiation
+    int* k_v = nullptr; int* k_nidx = nullptr; int* k_slot = nullptr; int* k_st = nullptr;
+    unsigned* qrow = nullptr;
+    const int qstride = (dim >> 3) + 16;            // words a row, padded off the banks
+    const int qbstride = (dim >> 2) + 8;            // int8 path: words a byte plane
+    if (TC) {
+        size_t off = (size_t)((p_claim + nsort) - (unsigned char*)smem);
+        off = (off + 15) & ~(size_t)15;
+        k_v = (int*)(smem + off);
+        k_nidx = k_v + nsort; k_slot = k_nidx + nsort; k_st = k_slot + nsort;
+        qrow = (unsigned*)(k_st + nsort);
+    }
+    __shared__ int s_nc;
+    __shared__ int s_acc[3][(NWB > 4) ? MAXD : 1];   // wide block: split-K partial sums
+    // agentC prefetch gate, using the residency of the TcCfg instance launched
+    constexpr bool pfc = TCK && std::is_same<XT, nib4>::value && ((PFC_CFG >> CFG) & 1);
+    bool pfon = false;
+    if constexpr (pfc) {
+        const long long nb = active ? (long long)gridDim.x : (long long)gridDim.x * gridDim.y;
+        const long long rmax = (long long)TcCfg<CFG>::RES * c_pfc_nsm;
+        const long long res = nb < rmax ? nb : rmax;
+        pfon = res * 64ll * (long long)(dim >> 1) <= (long long)PFC_MB * 1024 * 1024 && nb >= PFC_MINB;
+    }
+    __shared__ float s_tlo, s_tdel, s_tred[2][BLOCK / 32];
+    __shared__ unsigned long long s_tsum;
+    __shared__ int   s_slot, s_p, s_plin;
+    // 256 lineage bits, because lineage is a uint8 and V may be up to 256. This
+    // was one 32-bit word, which silently shifted out of range for V > 32 -- the
+    // measurements at V = 32 sat exactly on that boundary.
+    __shared__ unsigned s_retired[8];
+    // Stalling is a different signal from stop_eps: eps asks "is the frontier
+    // too far", this asks "has the answer stopped moving". A hard query keeps a
+    // close frontier for a long time without improving, and only this catches it.
+    __shared__ float s_best_k;
+    __shared__ int   s_stall;
+    // How much of an expansion landed on ground already covered -- this branch's
+    // own visited set, or a node another branch has claimed. The cache knows this
+    // for free, and it says "you are retreading" directly, where stop_eps can only
+    // ask "are you far". A branch whose neighbours are all already taken has
+    // nowhere to go, and spending its remaining budget is what makes the
+    // uncoordinated arm saturate.
+    __shared__ int s_nbr, s_cov, s_crowd_run;
+    __shared__ int s_nkeep;        // candidates that can still reach the queue
+
+    const size_t bid = (size_t)q * J + j;
+    int*  vis = visited  + bid * H;
+    int*  ctr = counters + bid * NCTR;
+    int*  qid = ids      + bid * L;
+    float* qd = dist     + bid * L;
+    unsigned char* qe = expd + bid * L;
+    unsigned char* ql = lin  + bid * L;
+    int*   cid = (Hc > 0) ? cache_id + (size_t)q * Hc : nullptr;
+    float* cdd = (Hc > 0) ? cache_d  + (size_t)q * Hc : nullptr;
+
+    for (int t = tid; t < dim; t += BLOCK) qstore(&sq[t], Qv[(size_t)q * dim + t]);
+    if (TC) {
+        // q ~= lo + del * qq, qq in 0..4095, stored as three nibble rows (high,
+        // mid, low) plus a row of ones; word w holds dimensions 8w..8w+7, low
+        // nibble first, exactly as the corpus codes are packed.
+        const int wid = tid >> 5, l32 = tid & 31;
+        float lo = FLT_MAX, hi = -FLT_MAX;
+        for (int t = tid; t < dim; t += BLOCK) {
+            const float x = Qv[(size_t)q * dim + t]; lo = fminf(lo, x); hi = fmaxf(hi, x);
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            lo = fminf(lo, __shfl_xor_sync(0xffffffffu, lo, o));
+            hi = fmaxf(hi, __shfl_xor_sync(0xffffffffu, hi, o));
+        }
+        if (l32 == 0 && wid < BLOCK / 32) { s_tred[0][wid] = lo; s_tred[1][wid] = hi; }
+        if (tid == 0) s_tsum = 0ull;
+        __syncthreads();
+        if (tid == 0) {
+            for (int w = 1; w < BLOCK / 32; ++w) { lo = fminf(lo, s_tred[0][w]); hi = fmaxf(hi, s_tred[1][w]); }
+            s_tlo = lo; s_tdel = (hi > lo) ? (hi - lo) / 4095.f : 1.f;
+        }
+        __syncthreads();
+        const float qlo = s_tlo, qinv = 1.f / s_tdel;
+        unsigned long long part = 0ull;
+        for (int w = tid; w < (dim >> 3); w += BLOCK) {
+            unsigned r0 = 0u, r1 = 0u, r2 = 0u;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float x = Qv[(size_t)q * dim + w * 8 + i];
+                const int qq = min(4095, max(0, __float2int_rn((x - qlo) * qinv)));
+                part += (unsigned)qq;
+                r0 |= (unsigned)(qq >> 8) << (4 * i);
+                r1 |= (unsigned)((qq >> 4) & 15) << (4 * i);
+                r2 |= (unsigned)(qq & 15) << (4 * i);
+            }
+            if (tc4 == 2) {
+                // byte planes: word 2w = even coordinates, 2w+1 = odd
+                unsigned h0 = 0u, h1 = 0u, l0 = 0u, l1 = 0u;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float x = Qv[(size_t)q * dim + w * 8 + i];
+                    const int qq = min(4095, max(0, __float2int_rn((x - qlo) * qinv)));
+                    const int sh = 8 * (i >> 1);
+                    if (i & 1) { h1 |= (unsigned)(qq >> 8) << sh; l1 |= (unsigned)(qq & 255) << sh; }
+                    else       { h0 |= (unsigned)(qq >> 8) << sh; l0 |= (unsigned)(qq & 255) << sh; }
+                }
+                qrow[0 * qbstride + 2 * w] = h0; qrow[0 * qbstride + 2 * w + 1] = h1;
+                qrow[1 * qbstride + 2 * w] = 0x01010101u; qrow[1 * qbstride + 2 * w + 1] = 0x01010101u;
+                qrow[2 * qbstride + 2 * w] = l0; qrow[2 * qbstride + 2 * w + 1] = l1;
+            } else {
+                qrow[0 * qstride + w] = r0; qrow[1 * qstride + w] = r1;
+                qrow[2 * qstride + w] = r2; qrow[3 * qstride + w] = 0x11111111u;
+            }
+        }
+        atomicAdd(&s_tsum, part);
+        __syncthreads();
+    }
+    // <q, mu> and sum(q) are the same for every candidate of this query, so the
+    // estimator needs them once rather than per neighbour.
+    __shared__ float s_qmu, s_qsum, s_rad;
+    if (tid == 0) { s_qmu = 0.f; s_qsum = 0.f; }
+    __syncthreads();
+    if (codes) {
+        float a = 0.f, b = 0.f;
+        for (int t = tid; t < dim; t += BLOCK) {
+            const float qt = Qv[(size_t)q * dim + t];
+            a += qt * cmu[t]; b += qt;
+        }
+        atomicAdd(&s_qmu, a); atomicAdd(&s_qsum, b);
+    }
+    __syncthreads();                       // s_qmu / s_qsum are read below
+    for (int i = tid; i < L; i += BLOCK) {
+        s_id[i] = qid[i]; s_d[i] = qd[i]; s_e[i] = qe[i]; s_l[i] = ql[i];
+    }
+    // Retirement is re-derived every call rather than stored: it is a function
+    // of the state, it is monotone, and a re-check costs no expansion.
+    for (int i = tid; i < 8; i += BLOCK) s_retired[i] = 0u;
+    if (tid == 0) { s_best_k = FLT_MAX; s_stall = 0; s_crowd_run = 0; }
+    // r4: the block's own counters 0, 8 and 9 live in shared memory for the call:
+    // only tid 0 of this block touches them, and a global read-modify-write on
+    // the step's critical path is an L2 round trip each.
+    __syncthreads();
+    if (exclusive == 1 && Hc > 0 && ctr[0] == 0) {   // claims at evaluation: claim the seeds first
+        claim_seeds(s_id, s_d, s_e, L, cid, cdd, Hc, cache_epoch, tid, ctr TRACE_ARGS);
+        __syncthreads();
+    }
+
+    // ======================================================================
+    // r4 fast control path (TC, tc4 == 2, POLICY_BEST or V <= 1).
+    // Same decisions and the same arithmetic as advance_body's TC path; only
+    // the control around them is restructured:
+    //  - 4 barriers a step (merge | probe+decide | gather | rank) instead of ~25
+    //  - parent select = ballot over the merge outputs (no tid0 scan), done in
+    //    the merge phase; queue double-buffered (no copy-back)
+    //  - deg[p] and the G row are loaded together; G kept in a register; the
+    //    cache probe and the visited/fresh decision are one phase
+    //  - keep-compaction folded into the producers (cached hits, finish);
+    //    bitonic sort replaced by an exact rank sort of the kept candidates
+    //  - counters in registers / shared, flushed once at exit
+    //  - the shared bound is prefetched one phase ahead (min with own radius
+    //    makes this equal to reading it at select time, up to other blocks'
+    //    racing updates, which were never ordered anyway)
+    // ======================================================================
+    {
+    const int wid = tid >> 5, l32 = tid & 31;
+    const unsigned lt_mask = (1u << l32) - 1u;
+    const int kr = (kstop < L) ? kstop : L;
+    const bool early = (stop_eps >= 0.f);
+    int*   c2_id = p_slot;
+    float* c2_d  = p_d;
+    unsigned char* c2_l = p_claim;
+    __shared__ int s_first;
+    __shared__ float s_gb;
+    int nexp = ctr[0];
+    __shared__ int s_cc[6];          // c1 c4 c5 c8 c9 c10
+    __shared__ float s_bk; __shared__ int s_stl;
+    // queue double buffer by parity: s_* = buffer cur, n_* = buffer cur ^ 1
+    int*   const id0 = s_id; float* const d0 = s_d; unsigned char* const e0 = s_e;
+    int cur = 0;
+#define R4_BUFS int* s_id = id0 + cur * L; int* n_id = id0 + (cur ^ 1) * L; \
+    float* s_d = d0 + cur * L; float* n_d = d0 + (cur ^ 1) * L; \
+    unsigned char* s_e = e0 + cur * 2 * L; unsigned char* s_l = s_e + L; \
+    unsigned char* n_e = e0 + (cur ^ 1) * 2 * L; unsigned char* n_l = n_e + L; \
+    (void)n_id; (void)n_d; (void)n_e; (void)n_l;
+    auto warp_append = [&](bool pred, int* counter) -> int {
+        const unsigned b = __ballot_sync(0xffffffffu, pred);
+        int basep = 0;
+        if (b) {
+            const int leader = __ffs(b) - 1;
+            if (l32 == leader) basep = atomicAdd(counter, __popc(b));
+            basep = __shfl_sync(0xffffffffu, basep, leader);
+        }
+        return basep + __popc(b & lt_mask);
+    };
+    auto not_retired = [&](unsigned li) -> bool { return !(s_retired[li >> 5] & (1u << (li & 31))); };
+    // initial select scan over the loaded queue
+    if (tid == 0) {
+        s_first = L; s_nc = 0; s_nkeep = 0; s_nbr = 0; s_cov = 0;
+        for (int k = 0; k < 6; ++k) s_cc[k] = 0;
+        s_bk = FLT_MAX; s_stl = 0;
+        s_gb = (bound && early) ? ((volatile float*)bound)[q] : FLT_MAX;
+    }
+    __syncthreads();
+    for (int ob = 0; ob < L; ob += BLOCK) {
+        const int o = ob + tid;
+        bool pr = false;
+        if (o < L) pr = s_id[o] >= 0 && s_e[o] == 0 && not_retired(s_l[o]);
+        const unsigned b = __ballot_sync(0xffffffffu, pr);
+        if (b && l32 == 0) atomicMin(&s_first, ob + wid * 32 + __ffs(b) - 1);
+    }
+    __syncthreads();
+    int step = 0;
+    while (true) {
+        R4_BUFS
+        // ---- decide (uniform: shared values read after a barrier) ----
+        if (step >= delta) break;
+        if (nexp >= max_expansions) break;
+        int slot = s_first;
+        if (slot >= L) slot = -1;
+        else if (early) {
+            float radius = (kr > 0 && s_id[kr - 1] >= 0) ? s_d[kr - 1] : FLT_MAX;
+            if (bound) { const float gb = s_gb; if (gb < radius) radius = gb; }
+            const float limit = (radius == FLT_MAX) ? FLT_MAX : (radius >= 0.f ? radius * (1.f + stop_eps) : radius * (1.f - stop_eps));
+            if (!(s_d[slot] <= limit)) slot = -1;
+        }
+        if (slot < 0) { if (tid == 0) ctr[3] = 1; break; }
+        const int p = s_id[slot];
+        const unsigned char plin = s_l[slot];
+        nexp += 1;
+        if (tid == 0) { s_e[slot] = 1; TRACE_EV(TR_EXPAND, p, s_d[slot], nexp, slot); }
+        float worst = (s_id[L - 1] >= 0) ? s_d[L - 1] : FLT_MAX;
+
+        // ---- phase A: G row + deg together, cache probe, visited, decide ----
+        int dp = D, v = -1;
+        if (tid < D) v = __ldg(G + (size_t)p * D + tid);
+        if (deg) dp = __ldg(deg + p);
+        float gbn = FLT_MAX;
+        if (tid == 0 && bound && early) gbn = ((volatile float*)bound)[q];   // consumed next step
+        if (tid >= dp) v = -1;
+        int psort = 2; while (psort < dp && psort < MAXD) psort <<= 1;
+        const bool isv = v >= 0;
+        int slotc = -1, state = CACHE_MINE;
+        float dd = FLT_MAX;
+        bool isnew = isv;
+        if (isv) {
+            int nw = 1;
+            r5_probe2(cid, Hc, vis, H, v, cache_epoch, &ctr[2], slotc, state, nw);
+            isnew = nw != 0;
+            if (Hc > 0) {
+                if (slotc >= 0 && state == CACHE_READY) dd = ((volatile float*)cdd)[slotc];
+                if (pfc && pfon && (slotc < 0 || state == CACHE_MINE))
+                    pfc_row(reinterpret_cast<const unsigned char*>(X) + (size_t)v * (dim >> 1), dim >> 1);
+            }
+        }
+        if (isnew && pfc && pfon && Hc <= 0)
+            pfc_row(reinterpret_cast<const unsigned char*>(X) + (size_t)v * (dim >> 1), dim >> 1);
+        const bool others = (slotc >= 0) && (state != CACHE_MINE);
+        const bool excl = isnew && exclusive && others;
+        const bool fresh = isnew && !excl && dd == FLT_MAX;
+        const bool cached = isnew && !excl && dd != FLT_MAX;
+        if (isnew && Hc > 0 && slotc < 0) TRACE_EV(TR_PFAIL, v, 0.f, nexp, 0);
+        if (excl) TRACE_EV(TR_REFUSE, v, 0.f, nexp, state);
+        if (cached) TRACE_EV(TR_READ, v, dd, nexp, 0);
+        { const unsigned b4 = __ballot_sync(0xffffffffu, excl || cached);
+          if (l32 == 0 && b4) atomicAdd(&s_cc[1], __popc(b4)); }
+        if (Hc > 0) {                              // claim-table lookups
+            const unsigned b10 = __ballot_sync(0xffffffffu, isv);
+            if (l32 == 0 && b10) atomicAdd(&s_cc[5], __popc(b10));
+        }
+        const bool keepc = cached && (worst == FLT_MAX || dd <= worst);
+        {
+            const int kf = warp_append(fresh, &s_nc);
+            if (fresh) { k_v[kf] = v; k_slot[kf] = slotc; k_st[kf] = state; }
+            const int kk = warp_append(keepc, &s_nkeep);
+            if (keepc) { c_id[kk] = v; c_d[kk] = dd; c_l[kk] = plin; }
+        }
+        if (crowd_frac > 0.f) {
+            const unsigned bn = __ballot_sync(0xffffffffu, isv);
+            const unsigned bc = __ballot_sync(0xffffffffu, (isv && !isnew) || excl);
+            if (l32 == 0) { if (bn) atomicAdd(&s_nbr, __popc(bn)); if (bc) atomicAdd(&s_cov, __popc(bc)); }
+        }
+        __syncthreads();
+
+        // ---- gather + MMA + finish (publish, keep-append) ----
+        {
+            const int nc = s_nc;
+            const float qlo = s_tlo, qdel = s_tdel;
+            const long long qsum8 = 8ll * (long long)s_tsum;
+            for (int base = wid * 16; base < nc; base += (BLOCK / 32) * 16) {
+                int hA, nA, lA, hB, nB, lB;
+                const int g = l32 >> 2;
+                float sA = 1.f, sB = 1.f;
+                if (xscale && (l32 & 3) == 0) {
+                    if (base + g < nc)
+                        asm volatile("ld.global.nc.f32 %0, [%1];" : "=f"(sA) : "l"(xscale + k_v[base + g]));
+                    if (base + g + 8 < nc)
+                        asm volatile("ld.global.nc.f32 %0, [%1];" : "=f"(sB) : "l"(xscale + k_v[base + g + 8]));
+                }
+                tc8_tile<CFG>(reinterpret_cast<const unsigned char*>(X), dim, qrow, qbstride,
+                              k_v, base, nc, l32, hA, nA, lA, hB, nB, lB);
+                const long long SA = 256ll * hA + lA, SB = 256ll * hB + lB;
+                const bool okA = (l32 & 3) == 0 && base + g < nc;
+                const bool okB = (l32 & 3) == 0 && base + g + 8 < nc;
+                float dA = FLT_MAX, dB = FLT_MAX;
+                int vA = -1, vB = -1;
+                bool pubA = false, pubB = false;
+                int slA = -1, slB = -1;
+                if (okA) {
+                    const long long sn = (long long)nA - 8ll * dim;
+                    const float acc = qlo * (float)sn + qdel * (float)(SA - qsum8);
+                    dA = 1.f - sA * acc; vA = k_v[base + g];
+                    slA = k_slot[base + g]; pubA = slA >= 0 && k_st[base + g] == CACHE_MINE;
+                }
+                if (okB) {
+                    const long long sn = (long long)nB - 8ll * dim;
+                    const float acc = qlo * (float)sn + qdel * (float)(SB - qsum8);
+                    dB = 1.f - sB * acc; vB = k_v[base + g + 8];
+                    slB = k_slot[base + g + 8]; pubB = slB >= 0 && k_st[base + g + 8] == CACHE_MINE;
+                }
+                if (pubA || pubB) {
+                    // cache_publish, both slots under one fence: each distance is
+                    // still visible before its key.
+                    if (pubA) ((volatile float*)cdd)[slA] = dA;
+                    if (pubB) ((volatile float*)cdd)[slB] = dB;
+                    __threadfence();
+                    if (pubA) ((volatile int*)cid)[slA] = ((cache_epoch & CEPOCH_MASK) << CKEY_BITS) | (vA + 1);
+                    if (pubB) ((volatile int*)cid)[slB] = ((cache_epoch & CEPOCH_MASK) << CKEY_BITS) | (vB + 1);
+                }
+                { const unsigned b5 = __ballot_sync(0xffffffffu, pubA) , b5b = __ballot_sync(0xffffffffu, pubB);
+                  const unsigned b1 = __ballot_sync(0xffffffffu, okA), b1b = __ballot_sync(0xffffffffu, okB);
+                  if (l32 == 0) { atomicAdd(&s_cc[0], __popc(b1) + __popc(b1b)); if (b5 | b5b) atomicAdd(&s_cc[2], __popc(b5) + __popc(b5b)); } }
+                worst = (s_id[L - 1] >= 0) ? s_d[L - 1] : FLT_MAX;
+                if (okA) TRACE_EV(TR_EVAL, vA, dA, nexp, 0);
+                if (okB) TRACE_EV(TR_EVAL, vB, dB, nexp, 0);
+                bool kA = okA && (worst == FLT_MAX || dA <= worst);
+                bool kB = okB && (worst == FLT_MAX || dB <= worst);
+                // duplicate-safe lists (see in_list): with H == 1 a candidate queued
+                // without a successful claim is checked against the list
+                if (kA && H == 1 && slA < 0 && in_list(s_id, L, vA)) {
+                    kA = false; atomicAdd(&ctr[7], 1); TRACE_EV(TR_DUPLIST, vA, dA, nexp, 0);
+                }
+                if (kB && H == 1 && slB < 0 && in_list(s_id, L, vB)) {
+                    kB = false; atomicAdd(&ctr[7], 1); TRACE_EV(TR_DUPLIST, vB, dB, nexp, 0);
+                }
+                const int pa = warp_append(kA, &s_nkeep);
+                const int pb = warp_append(kB, &s_nkeep);
+                if (kA) { c_id[pa] = vA; c_d[pa] = dA; c_l[pa] = plin; }
+                if (kB) { c_id[pb] = vB; c_d[pb] = dB; c_l[pb] = plin; }
+            }
+        }
+        __syncthreads();
+
+        // ---- rank sort of the kept candidates into c2 ----
+        const int nkeep = s_nkeep;
+        int msort = 2; while (msort < nkeep) msort <<= 1;
+        if (msort > psort) msort = psort;
+        if (CFG == 2 && msort <= 128) {
+            if (tid < 32) {
+                if (msort <= 32)      warp_bitonic_to<1>(c_id, c_d, c_l, c2_id, c2_d, c2_l, tid, nkeep, msort);
+                else if (msort <= 64) warp_bitonic_to<2>(c_id, c_d, c_l, c2_id, c2_d, c2_l, tid, nkeep, msort);
+                else                  warp_bitonic_to<4>(c_id, c_d, c_l, c2_id, c2_d, c2_l, tid, nkeep, msort);
+            }
+        } else
+        if (tid < nkeep) {
+            const float md = c_d[tid]; const int mi = c_id[tid]; const unsigned char ml = c_l[tid];
+            int r = 0;
+            for (int jx = 0; jx < nkeep; ++jx) {
+                const float od = c_d[jx]; const int oi = c_id[jx];
+                r += (od < md) || (od == md && (oi < mi || (oi == mi && jx < tid)));
+            }
+            c2_id[r] = mi; c2_d[r] = md; c2_l[r] = ml;
+        } else if (tid < msort) {
+            c2_id[tid] = -1; c2_d[tid] = FLT_MAX; c2_l[tid] = 0;
+        }
+        if (tid == 0) {
+            s_cc[3] += nkeep; s_cc[4] += 1;
+            s_nc = 0; s_first = L;
+            if (bound && early) s_gb = gbn;
+            if (crowd_frac > 0.f) {
+                const float cov = (s_nbr > 0) ? ((float)s_cov / (float)s_nbr) : 0.f;
+                if (cov >= crowd_frac) {
+                    if (++s_crowd_run >= 2) {
+                        const unsigned li = (unsigned)plin;
+                        s_retired[li >> 5] |= (1u << (li & 31));
+                        ctr[7] += 1;
+                        s_crowd_run = 0;
+                    }
+                } else {
+                    s_crowd_run = 0;
+                }
+            }
+        }
+        __syncthreads();
+
+        // ---- merge-path (unchanged) + next-parent ballot ----
+        for (int ob = 0; ob < L; ob += BLOCK) {
+            const int o = ob + tid;
+            bool pr = false;
+            if (o < L) {
+                int lo = max(0, o - msort), hi = min(o, L);
+                while (lo < hi) {
+                    const int i = (lo + hi) >> 1, jj = o - i;
+                    if (jj > 0 && !lt(c2_d[jj - 1], c2_id[jj - 1], s_d[i], s_id[i])) lo = i + 1;
+                    else                                                           hi = i;
+                }
+                const int i = lo, jj = o - i;
+                const bool takeA = (jj >= msort) ||
+                                   (i < L && lt(s_d[i], s_id[i], c2_d[jj], c2_id[jj]));
+                int oid; float od; unsigned char oe, ol;
+                if (takeA) { oid = s_id[i]; od = s_d[i]; oe = s_e[i]; ol = s_l[i]; }
+                else       { oid = c2_id[jj]; od = c2_d[jj]; oe = 0; ol = c2_l[jj]; }
+                if (oid < 0) { od = FLT_MAX; oe = 1; ol = 0; }
+                n_id[o] = oid; n_d[o] = od; n_e[o] = oe; n_l[o] = ol;
+                pr = oid >= 0 && oe == 0 && not_retired(ol);
+                if (o == kr - 1) {
+                    if (bound && oid >= 0) bound_min(bound + q, od);
+                    if (stall_patience > 0) {
+                        const float bk = (oid >= 0) ? od : FLT_MAX;
+                        if (bk < s_bk) { s_bk = bk; s_stl = 0; } else { s_stl += 1; }
+                    }
+                }
+            }
+            const unsigned b = __ballot_sync(0xffffffffu, pr);
+            if (b && l32 == 0) atomicMin(&s_first, ob + wid * 32 + __ffs(b) - 1);
+        }
+        if (tid == 0) { s_nkeep = 0; s_nbr = 0; s_cov = 0; if (kr == 0 && stall_patience > 0) s_stl += 1; }
+        __syncthreads();
+        cur ^= 1;
+        step += 1;
+        if (stall_patience > 0 && s_stl >= stall_patience) { if (tid == 0) ctr[6] = 1; break; }
+    }
+    // counters, once
+    __syncthreads();
+    if (tid == 0) { ctr[0] = nexp; ctr[8] += s_cc[3]; ctr[9] += s_cc[4];
+        if (s_cc[0]) atomicAdd(&ctr[1], s_cc[0]); if (s_cc[1]) atomicAdd(&ctr[4], s_cc[1]); if (s_cc[2]) atomicAdd(&ctr[5], s_cc[2]);
+        if (s_cc[5]) atomicAdd(&ctr[10], s_cc[5]); }
+    { R4_BUFS
+    for (int i = tid; i < L; i += BLOCK) {
+        qid[i] = s_id[i]; qd[i] = s_d[i]; qe[i] = s_e[i]; ql[i] = s_l[i];
+    }
+    }
+    }
+#undef R4_BUFS
+}
+
+
+// advance_body out of line, the fallback of the fast instances
+template <int TEAM, typename XT, bool TCK, int CFG>
+__device__ __noinline__ void advance_body_ni(const XT* __restrict__ X,
+                               const int*   __restrict__ G,
+                               const float* __restrict__ Qv,
+                               int* ids, float* dist, unsigned char* expd,
+                               unsigned char* lin, int* visited, int* counters,
+                               int dim, int D, int J, int L, int H,
+                               int metric, int delta, int max_expansions,
+                               int policy, int V, float stop_eps, int kstop,
+                               int* cache_id, float* cache_d, int Hc, float* bound,
+                               int cache_epoch,
+                               int exclusive, int stall_patience,
+                               float crowd_frac, const int* active,
+                               const int* __restrict__ codes,
+                               const float* __restrict__ alpha,
+                               const float* __restrict__ cmu,
+                               int cwords, float cmargin,
+                               const int* __restrict__ deg, int Dmax,
+                               const float* __restrict__ xscale, int tc4) {
+    advance_body<TEAM, XT, TCK, CFG>(X, G, Qv, ids, dist, expd, lin, visited, counters, dim, D, J, L, H, metric, delta, max_expansions, policy, V, stop_eps, kstop, cache_id, cache_d, Hc, bound, cache_epoch, exclusive, stall_patience, crowd_frac, active, codes, alpha, cmu, cwords, cmargin, deg, Dmax, xscale, tc4);
+}
+template <int TEAM, typename XT, int CFG>
+__global__ __launch_bounds__(TcCfg<CFG>::NW * 32, TcCfg<CFG>::RES)
 void advance_tc_kernel(const XT* __restrict__ X,
                                const int*   __restrict__ G,
                                const float* __restrict__ Qv,
@@ -1659,7 +3256,24 @@ void advance_tc_kernel(const XT* __restrict__ X,
                                const float* __restrict__ cmu,
                                int cwords, float cmargin,
                                const int* __restrict__ deg, int Dmax,
-                               const float* __restrict__ xscale, int tc4) { advance_body<TEAM, XT, true>(X, G, Qv, ids, dist, expd, lin, visited, counters, dim, D, J, L, H, metric, delta, max_expansions, policy, V, stop_eps, kstop, cache_id, cache_d, Hc, bound, cache_epoch, exclusive, stall_patience, crowd_frac, active, codes, alpha, cmu, cwords, cmargin, deg, Dmax, xscale, tc4); }
+                               const float* __restrict__ xscale, int tc4) {
+    if constexpr (CFG != 0 && !std::is_same<XT, nib4>::value) {
+        return;                          // cfg 1..3 exist for 4-bit codes only (host-checked)
+    } else if constexpr (TcCfg<CFG>::FAST) {
+        // The fast loops cover SynQ on int8 MMAs (tc4 == 2) with the nearest-first
+        // policy and claims at evaluation (or no claims); claims at expansion probe
+        // the table during selection and take advance_body, out of line so that it
+        // does not cost the fast loop registers.
+        if (tc4 == 2 && (policy != POLICY_ROUND_ROBIN || V <= 1) && !(exclusive >= 2 && Hc > 0)) {
+            if constexpr (CFG == 1) advance_fast0<TEAM, XT, true, CFG>(X, G, Qv, ids, dist, expd, lin, visited, counters, dim, D, J, L, H, metric, delta, max_expansions, policy, V, stop_eps, kstop, cache_id, cache_d, Hc, bound, cache_epoch, exclusive, stall_patience, crowd_frac, active, codes, alpha, cmu, cwords, cmargin, deg, Dmax, xscale, tc4);
+            else                    advance_fast<TEAM, XT, true, CFG>(X, G, Qv, ids, dist, expd, lin, visited, counters, dim, D, J, L, H, metric, delta, max_expansions, policy, V, stop_eps, kstop, cache_id, cache_d, Hc, bound, cache_epoch, exclusive, stall_patience, crowd_frac, active, codes, alpha, cmu, cwords, cmargin, deg, Dmax, xscale, tc4);
+        } else {
+            advance_body_ni<TEAM, XT, true, CFG>(X, G, Qv, ids, dist, expd, lin, visited, counters, dim, D, J, L, H, metric, delta, max_expansions, policy, V, stop_eps, kstop, cache_id, cache_d, Hc, bound, cache_epoch, exclusive, stall_patience, crowd_frac, active, codes, alpha, cmu, cwords, cmargin, deg, Dmax, xscale, tc4);
+        }
+    } else {
+        advance_body<TEAM, XT, true, CFG>(X, G, Qv, ids, dist, expd, lin, visited, counters, dim, D, J, L, H, metric, delta, max_expansions, policy, V, stop_eps, kstop, cache_id, cache_d, Hc, bound, cache_epoch, exclusive, stall_patience, crowd_frac, active, codes, alpha, cmu, cwords, cmargin, deg, Dmax, xscale, tc4);
+    }
+}
 
 
 // Shared memory a block needs: the query vector, plus the queue and candidate
@@ -1679,6 +3293,28 @@ static void set_tc4(int64_t on) {
     TORCH_CHECK(on >= 0 && on <= 5 && on != 4, "set_tc4: 0 CUDA cores (float unpack), 1 int4 MMA, 2 int8 MMA (SynQ), "
                 "3 SynQ on CUDA cores (__dp4a), 5 SynQ on FP16 MMAs");
     g_tc4 = (int)on;
+}
+// Tensor Core tile configuration of the int8-MMA 4-bit path: -1 auto (by grid size
+// and d, in `advance`), else force one of TcCfg 0..3.
+static int g_tccfg = -1;
+static void set_tccfg(int64_t c) { TORCH_CHECK(c >= -1 && c <= 3, "set_tccfg: -1 (auto), 0, 1, 2 or 3"); g_tccfg = (int)c; }
+static int device_sms() {
+    static int cache[64] = {0};
+    int dev = 0, n = 0;
+    C10_CUDA_CHECK(cudaGetDevice(&dev));
+    if (dev < 64 && cache[dev]) return cache[dev];
+    C10_CUDA_CHECK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev));
+    if (dev < 64) cache[dev] = n;
+    return n;
+}
+// The prefetch gate's residency estimate needs the SM count in the kernel (c_pfc_nsm).
+static void set_pfc_nsm() {
+    static int done[64] = {0};
+    int dev = 0; C10_CUDA_CHECK(cudaGetDevice(&dev));
+    if (dev < 64 && done[dev]) return;
+    const int n = device_sms();
+    C10_CUDA_CHECK(cudaMemcpyToSymbol(c_pfc_nsm, &n, sizeof(int)));
+    if (dev < 64) done[dev] = 1;
 }
 static inline size_t shmem_tc4(int dim, int Dmax) {
     int nsort = 2; while (nsort < Dmax && nsort < MAXD) nsort <<= 1;
@@ -1898,24 +3534,54 @@ void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
     dim3 grid = nact ? dim3(nact, 1) : dim3(J, ids.size(0));
     auto stream = at::cuda::getCurrentCUDAStream();
     if (tc4) {
-        DISPATCH_TEAM(team_size, advance_tc_kernel, grid, shm, stream,
-                      X, xbits, G.data_ptr<int>(), Qv.data_ptr<float>(),
-                      ids.data_ptr<int>(), dist.data_ptr<float>(), expd.data_ptr<unsigned char>(),
-                      lin.data_ptr<unsigned char>(), visited.data_ptr<int>(), counters.data_ptr<int>(),
-                      dim, D, J, L, H, (int)metric, (int)delta, (int)max_expansions,
-                      (int)policy, (int)V_in, (float)stop_eps, (int)kstop,
-                      Hc ? cache_id.data_ptr<int>() : nullptr,
-                      Hc ? cache_d.data_ptr<float>() : nullptr, Hc,
-                      bound.numel() ? bound.data_ptr<float>() : nullptr,
-                      (int)cache_epoch, (int)exclusive,
-                      (int)stall_patience, (float)crowd_frac,
-                      nact ? active.data_ptr<int>() : nullptr,
-                      ncode ? codes.data_ptr<int>() : nullptr,
-                      ncode ? alpha.data_ptr<float>() : nullptr,
-                      ncode ? cmu.data_ptr<float>() : nullptr,
-                      ncode, (float)code_margin,
-                      deg.numel() ? deg.data_ptr<int>() : nullptr, Dmax,
-                      xscale.numel() ? xscale.data_ptr<float>() : nullptr, tc4);
+        // Tile configuration (see TcCfg), SynQ on int8 MMAs over 4-bit codes only;
+        // every other Tensor Core form runs cfg 0. A grid of at most one block an
+        // SM at d >= 2048 takes the wide block; a grid that fits in three blocks an
+        // SM loses nothing to the deep 3-block kernel; past that, wide rows (which
+        // shared memory already holds to ~6 blocks an SM) take the 4-block one and
+        // narrow rows keep 8 blocks.
+        int cfg = 0;
+        if (tc4 == 2 && xbits == 4) {
+            cfg = g_tccfg;
+            if (cfg < 0) {
+                const long long blocks = (long long)grid.x * grid.y;
+                cfg = (blocks <= (long long)device_sms() && blocks >= TC3_MINB && dim >= TC3_MIND
+                       && shm + sizeof(int) * 3 * MAXD + 1024 <= 48u * 1024u) ? 3
+                    : blocks <= 3ll * device_sms() ? 2 : (dim >= 2048 ? 1 : 0);
+            }
+        }
+        TORCH_CHECK(team_size == 4 || team_size == 8 || team_size == 16 || team_size == 32,
+                    "team_size must be 4, 8, 16 or 32");
+        typedef decltype(&advance_tc_kernel<16, nib4, 0>) KernNib4;
+        typedef decltype(&advance_tc_kernel<16, nib8, 0>) KernNib8;
+#define TC_PICK(T, C) (team_size == 4 ? &advance_tc_kernel<4, T, C> : team_size == 8 ? &advance_tc_kernel<8, T, C> \
+                       : team_size == 16 ? &advance_tc_kernel<16, T, C> : &advance_tc_kernel<32, T, C>)
+        KernNib4 k4 = nullptr; KernNib8 k8 = nullptr;
+        if (xbits == 8) k8 = TC_PICK(nib8, 0);
+        else k4 = cfg == 3 ? TC_PICK(nib4, 3) : cfg == 2 ? TC_PICK(nib4, 2) : cfg == 1 ? TC_PICK(nib4, 1) : TC_PICK(nib4, 0);
+#undef TC_PICK
+        const int nthr = cfg == 3 ? TcCfg<3>::NW * 32 : BLOCK;
+        set_pfc_nsm();
+#define TC_ARGS G.data_ptr<int>(), Qv.data_ptr<float>(), \
+            ids.data_ptr<int>(), dist.data_ptr<float>(), expd.data_ptr<unsigned char>(), \
+            lin.data_ptr<unsigned char>(), visited.data_ptr<int>(), counters.data_ptr<int>(), \
+            dim, D, J, L, H, (int)metric, (int)delta, (int)max_expansions, \
+            (int)policy, (int)V_in, (float)stop_eps, (int)kstop, \
+            Hc ? cache_id.data_ptr<int>() : nullptr, \
+            Hc ? cache_d.data_ptr<float>() : nullptr, Hc, \
+            bound.numel() ? bound.data_ptr<float>() : nullptr, \
+            (int)cache_epoch, (int)exclusive, \
+            (int)stall_patience, (float)crowd_frac, \
+            nact ? active.data_ptr<int>() : nullptr, \
+            ncode ? codes.data_ptr<int>() : nullptr, \
+            ncode ? alpha.data_ptr<float>() : nullptr, \
+            ncode ? cmu.data_ptr<float>() : nullptr, \
+            ncode, (float)code_margin, \
+            deg.numel() ? deg.data_ptr<int>() : nullptr, Dmax, \
+            xscale.numel() ? xscale.data_ptr<float>() : nullptr, tc4
+        if (k8) k8<<<grid, nthr, shm, stream>>>((const nib8*)X.data_ptr<uint8_t>(), TC_ARGS);
+        else    k4<<<grid, nthr, shm, stream>>>((const nib4*)X.data_ptr<uint8_t>(), TC_ARGS);
+#undef TC_ARGS
     } else {
         DISPATCH_TEAM(team_size, advance_kernel, grid, shm, stream,
                       X, xbits, G.data_ptr<int>(), Qv.data_ptr<float>(),
@@ -2266,10 +3932,73 @@ static std::vector<int64_t> occupancy(int64_t dim, int64_t Dmax, int64_t L,
             (int64_t)smem_per_sm, (int64_t)nsm, BLOCK};
 }
 
+// ---------------------------------------------------------------------------
+// r6: the distances of engine.rerank's tensor path (L2 corpora, depth > 64), in
+// the exact arithmetic torch uses for
+//     L2: ((Xf[Ik].float() - q) ** 2).sum(-1)      IP: 1 - (Xf[Ik].float() * q).sum(-1)
+// then where(alive, dd, inf) -- without materialising the [n, nd, d] gather.
+// torch's inner-dim sum (ATen Reduce.cuh, fp32, d > 128, d % 4 == 0, d < 8192,
+// >= 16 outputs): 32 lanes an output, input vectorised by 4, lane l folds vectors
+// l, l+32, ... into four partials, partials combined 0+1+2+3, then a shfl_down
+// tree with offsets 1, 2, 4, 8, 16. The host side only takes this path for
+// shapes where that config is the one torch picks; the test compares bits.
+__global__ void rr_dd_kernel(const long long* __restrict__ Ik, const bool* __restrict__ alive,
+                             const __half* __restrict__ Xf, const float* __restrict__ Qv,
+                             int nrow, int nd, int dim, int metric, float* __restrict__ out) {
+    const int lane = threadIdx.x & 31;
+    const long long w = (long long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (w >= (long long)nrow * nd) return;
+    if (!alive[w]) { if (lane == 0) out[w] = __int_as_float(0x7f800000); return; }
+    const int r = (int)(w / nd);
+    const __half* x = Xf + (size_t)Ik[w] * dim;
+    const float* q = Qv + (size_t)r * dim;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    const int nv = dim >> 2;
+    #pragma unroll 4
+    for (int v = lane; v < nv; v += 32) {
+        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(x) + v);
+        const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+        const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+        const float4 qq = __ldg(reinterpret_cast<const float4*>(q) + v);
+        float s0, s1, s2, s3;
+        if (metric == 1) {
+            const float d0 = __fsub_rn(f01.x, qq.x), d1 = __fsub_rn(f01.y, qq.y);
+            const float d2 = __fsub_rn(f23.x, qq.z), d3 = __fsub_rn(f23.y, qq.w);
+            s0 = __fmul_rn(d0, d0); s1 = __fmul_rn(d1, d1); s2 = __fmul_rn(d2, d2); s3 = __fmul_rn(d3, d3);
+        } else {
+            s0 = __fmul_rn(f01.x, qq.x); s1 = __fmul_rn(f01.y, qq.y);
+            s2 = __fmul_rn(f23.x, qq.z); s3 = __fmul_rn(f23.y, qq.w);
+        }
+        a0 = __fadd_rn(a0, s0); a1 = __fadd_rn(a1, s1); a2 = __fadd_rn(a2, s2); a3 = __fadd_rn(a3, s3);
+    }
+    a0 = __fadd_rn(__fadd_rn(__fadd_rn(a0, a1), a2), a3);
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1) a0 = __fadd_rn(a0, __shfl_down_sync(0xffffffffu, a0, o));
+    if (lane == 0) out[w] = metric == 1 ? a0 : __fsub_rn(1.f, a0);
+}
+
+at::Tensor rerank_dd(at::Tensor Ik, at::Tensor alive, at::Tensor Xf, at::Tensor Qv, int64_t metric) {
+    TORCH_CHECK(Ik.is_cuda() && Ik.scalar_type() == at::kLong && Ik.dim() == 2 && Ik.is_contiguous(), "Ik: contiguous int64 [n, nd]");
+    TORCH_CHECK(alive.scalar_type() == at::kBool && alive.sizes() == Ik.sizes() && alive.is_contiguous(), "alive: contiguous bool [n, nd]");
+    TORCH_CHECK(Xf.scalar_type() == at::kHalf && Xf.is_contiguous(), "Xf: contiguous fp16");
+    TORCH_CHECK(Qv.scalar_type() == at::kFloat && Qv.is_contiguous() && Qv.size(0) == Ik.size(0) && Qv.size(1) == Xf.size(1), "Qv: contiguous fp32 [n, d]");
+    const int n = Ik.size(0), nd = Ik.size(1), dim = Xf.size(1);
+    TORCH_CHECK(dim % 4 == 0 && dim > 128 && dim <= 8160, "rerank_dd: 128 < d <= 8160, d % 4 == 0");
+    auto out = at::empty({n, nd}, Qv.options());
+    const long long nw = (long long)n * nd;
+    if (nw) rr_dd_kernel<<<(unsigned)((nw + 7) / 8), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        (const long long*)Ik.data_ptr<int64_t>(), alive.data_ptr<bool>(), (const __half*)Xf.data_ptr<at::Half>(),
+        Qv.data_ptr<float>(), n, nd, dim, (int)metric, out.data_ptr<float>());
+    C10_CUDA_CHECK(cudaGetLastError());
+    return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
+    mod.def("rerank_dd", &rerank_dd, "r6: tensor-path rescore distances in torch's exact arithmetic");
     mod.def("init_states", &init_states, "initialise per-branch search states");
     mod.def("advance",     &advance,     "advance each branch by delta expansions");
     mod.def("rerank_fused", &rerank_fused, "dedup + narrow top-depth + fp16 rescore + top-k, one block per query");
+    mod.def("set_tccfg",   &set_tccfg,   "Tensor Core tile configuration of the 4-bit int8-MMA path: -1 auto (by grid and d), 0..3 force one (TcCfg)");
     mod.def("set_tc4",     &set_tc4,     "4-bit expansion on Tensor Cores: 0 off, 1 int4 MMA (native on sm_80), 2 int8 MMA (native on sm_80/90/120), 3 SynQ with __dp4a, 5 SynQ on FP16 MMAs");
     mod.def("merge_branches", &merge_branches,
             "dedup by id and take the k nearest, one block per query");
