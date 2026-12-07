@@ -454,6 +454,47 @@ def overflow_guard(on: bool) -> bool:
     return was
 
 
+# Deferred overflow check (off by default). With it on, `search` does not read the
+# overflow count back right after the advance: it copies the count to pinned host
+# memory behind the advance, records an event, and the test -- the same test, with
+# the same error -- runs when the engine next needs the host anyway: at the end of
+# `rerank` (after its kernels are queued), at the next `init_states`, or in
+# `flush_overflow_check()`. What changes is only *where* an overflow is raised:
+# after the rerank of the search that overflowed instead of before it, or at the
+# next search when no rerank follows. Saves one host round trip per search.
+_DEFER_CHECK = False
+_PENDING = []
+
+
+def defer_overflow_check(on: bool) -> bool:
+    """Defer the per-search overflow check (see above). Returns the old setting.
+    Turning it off flushes what is pending."""
+    global _DEFER_CHECK
+    was, _DEFER_CHECK = _DEFER_CHECK, bool(on)
+    if not _DEFER_CHECK:
+        flush_overflow_check()
+    return was
+
+
+def _defer_check(st):
+    cnt = st.hash_failures.sum().to(torch.int32)
+    host = torch.empty((), dtype=torch.int32, pin_memory=True)
+    host.copy_(cnt, non_blocking=True)
+    ev = torch.cuda.Event()
+    ev.record()
+    _PENDING.append((host, ev, st))
+
+
+def flush_overflow_check():
+    """Run the overflow checks deferred so far; raises as `SearchState.check` does."""
+    global _PENDING
+    pend, _PENDING = _PENDING, []
+    for host, ev, st in pend:
+        ev.synchronize()
+        if int(host):
+            st.check()            # raises with the full message
+
+
 # The shared distance table is the one piece of state worth keeping between
 # searches. Clearing it costs 8 bytes a slot -- 8.4 GB for a 2000-query batch at
 # V = 128, which measured as the whole of the init stage -- and a generation tag
@@ -544,6 +585,8 @@ def init_states(X, Qv, seeds, L=16, B=16, D=None,
     `cache_slots` overrides the shared table's size (a power of two; default
     `cache_size(J, B, D)`). For tests: a tiny table makes the 32-slot claim probe fail.
     """
+    if _PENDING:
+        flush_overflow_check()
     if claim not in COORDINATION:
         raise ValueError(f"claim must be one of {COORDINATION}")
     if claim == "none":
@@ -694,8 +737,110 @@ def rerank(state: SearchState, Xf, Qv, k=10, depth=32, metric=METRIC_IP,
     # at a batch of 10^4 it is 20 ms of torch launches against well under one.
     if (fused and metric == METRIC_IP and Xf.dtype == torch.float16 and depth
             and depth <= 64 and ids.shape[1] <= 2048 and Xf.shape[1] % 256 == 0):
-        return ext().rerank_fused(ids.to(torch.int32).contiguous(), dist.float().contiguous(),
-                                  Xf.contiguous(), Qv.float().contiguous(), int(depth), int(k))[0]
+        r = ext().rerank_fused(ids.to(torch.int32).contiguous(), dist.float().contiguous(),
+                               Xf.contiguous(), Qv.float().contiguous(), int(depth), int(k))[0]
+    elif (_RERANK_GRAPHS and ids.is_cuda and Xf.is_cuda and ids.numel() <= _RR_GRAPH_MAX_IDS
+            and not torch.cuda.is_current_stream_capturing()):
+        r = _rerank_graphed(ids, dist, Xf, Qv, k, depth, metric, chunk)
+    else:
+        r = _rerank_tensor(ids, dist, Xf, Qv, k, depth, metric, chunk)
+    if _PENDING:
+        flush_overflow_check()
+    return r
+
+
+# The tensor path below is ~15 small launches per 256-query chunk; at GIST's batch
+# of 1000 they cost more host time than GPU time. It is captured once per shape
+# into a CUDA graph and replayed as one launch: the same kernels on the same
+# shapes, so the same bits. Keyed by everything the captured work depends on,
+# including the corpus (held by a weak reference, so a dropped corpus is never
+# read) and the current stream (the graph's input/output buffers are its own).
+# Only for queues of at most _RR_GRAPH_MAX_IDS entries in all: past that the GPU
+# work hides the launches, and each graph keeps copies of its inputs.
+_RERANK_GRAPHS = True
+_RR_GRAPHS = {}
+_RR_GRAPHS_MAX = 8
+_RR_GRAPH_MAX_IDS = 1 << 23
+
+
+def rerank_graphs(on: bool) -> bool:
+    """Replay the rerank's tensor path from CUDA graphs (default on). Returns the
+    old setting; turning it off drops the captured graphs."""
+    global _RERANK_GRAPHS
+    was, _RERANK_GRAPHS = _RERANK_GRAPHS, bool(on)
+    if not _RERANK_GRAPHS:
+        _RR_GRAPHS.clear()
+    return was
+
+
+def _rerank_graphed(ids, dist, Xf, Qv, k, depth, metric, chunk):
+    import weakref
+    dev = ids.device
+    key = (tuple(ids.shape), ids.dtype, tuple(dist.shape), dist.dtype, tuple(Qv.shape), Qv.dtype,
+           Xf.data_ptr(), tuple(Xf.shape), Xf.dtype, int(k), depth, int(metric), int(chunk),
+           dev.index, torch.cuda.current_stream(dev).cuda_stream)
+    ent = _RR_GRAPHS.get(key)
+    if ent is not None and ent[0]() is not Xf:
+        del _RR_GRAPHS[key]
+        ent = None
+    if ent is None:
+        if len(_RR_GRAPHS) >= _RR_GRAPHS_MAX:
+            _RR_GRAPHS.pop(next(iter(_RR_GRAPHS)))
+        si, sd, sq = ids.clone(), dist.clone(), Qv.clone()
+        cur = torch.cuda.current_stream(dev)
+        side = torch.cuda.Stream(device=dev)
+        side.wait_stream(cur)
+        with torch.cuda.stream(side):                       # warm-up outside the capture
+            _rerank_tensor(si, sd, Xf, sq, k, depth, metric, chunk)
+        cur.wait_stream(side)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            so = _rerank_tensor(si, sd, Xf, sq, k, depth, metric, chunk)
+        ent = _RR_GRAPHS[key] = (weakref.ref(Xf), g, si, sd, sq, so)
+    _, g, si, sd, sq, so = ent
+    si.copy_(ids); sd.copy_(dist); sq.copy_(Qv)
+    g.replay()
+    return so.clone()
+
+
+# rerank_dd (csrc) computes the tensor path's distances in the exact order of
+# torch's own reduction, without materialising the [n, depth, d] gather; it is
+# used only where that reduction's configuration is the one it reproduces, and the
+# first use of each (d, metric, output count) is checked bit for bit against torch
+# (a torch whose reduction differs then keeps the torch path).
+_RR_DD = True
+_RR_DD_OK = {}
+
+
+def _rerank_dists(Ik, alive, Xf, q, metric):
+    """[n, nd] exact distances of rows Ik of Xf to the queries q, inf where not alive."""
+    if (_RR_DD and Xf.dtype == torch.float16 and Xf.is_contiguous() and q.dtype == torch.float32
+            and Xf.shape[1] % 4 == 0 and 128 < Xf.shape[1] <= 8160 and Ik.numel() >= 16):
+        ck = (int(Xf.shape[1]), int(metric), int(Ik.numel()))
+        ok = _RR_DD_OK.get(ck)
+        if ok is None and torch.cuda.is_current_stream_capturing():
+            ok = False                          # unchecked shape inside a capture: torch path
+        if ok is not False:
+            dd = ext().rerank_dd(Ik.contiguous(), alive.contiguous(), Xf, q.contiguous(), int(metric))
+            if ok is None:
+                ref = _rerank_dists_torch(Ik, alive, Xf, q, metric)
+                ok = _RR_DD_OK[ck] = bool(torch.equal(dd.view(torch.int32), ref.view(torch.int32)))
+                if not ok:
+                    return ref
+            return dd
+    return _rerank_dists_torch(Ik, alive, Xf, q, metric)
+
+
+def _rerank_dists_torch(Ik, alive, Xf, q, metric):
+    V = Xf[Ik.clamp(min=0)]
+    qq = q.unsqueeze(1)
+    dd = (1.0 - (V.float() * qq).sum(-1)) if metric == METRIC_IP else \
+         ((V.float() - qq) ** 2).sum(-1)
+    return torch.where(alive, dd, torch.full_like(dd, float("inf")))
+
+
+@torch.no_grad()
+def _rerank_tensor(ids, dist, Xf, Qv, k, depth, metric, chunk):
     out = torch.full((ids.shape[0], k), -1, dtype=torch.int32, device=ids.device)
     for s in range(0, ids.shape[0], chunk):
         e = min(s + chunk, ids.shape[0])
@@ -720,17 +865,13 @@ def rerank(state: SearchState, Xf, Qv, k=10, depth=32, metric=METRIC_IP,
         keep = torch.topk(D, nd, dim=1, largest=False).indices
         Ik = torch.gather(I, 1, keep)
         alive = torch.gather(live, 1, keep)
-        V = Xf[Ik.clamp(min=0)]
-        q = Qv[s:e].unsqueeze(1)
-        dd = (1.0 - (V.float() * q).sum(-1)) if metric == METRIC_IP else \
-             ((V.float() - q) ** 2).sum(-1)
-        dd = torch.where(alive, dd, torch.full_like(dd, float("inf")))
+        dd = _rerank_dists(Ik, alive, Xf, Qv[s:e], metric)
         sel = torch.topk(dd, min(k, nd), dim=1, largest=False).indices
         got = torch.gather(Ik, 1, sel)
         got = torch.where(torch.gather(dd, 1, sel).isinf(),
                           torch.full_like(got, -1), got)
         out[s:e, : got.shape[1]] = got.to(torch.int32)
-        del V, dd
+        del dd
     return out
 
 
@@ -868,7 +1009,10 @@ def search(X, G, Qv, seeds, k=10, L=16, B=16, metric=METRIC_IP, team_size=None,
     else:
         advance(X, G, Qv, st, B, codes=codes, deg=deg, xscale=xscale, xbits=xbits)
     if _OVERFLOW_GUARD:
-        st.check()
+        if _DEFER_CHECK:
+            _defer_check(st)
+        else:
+            st.check()
     bi, bd = branch_topk(st, k)
     ids, dist = merge_branches(bi, bd, k)
     return ids, dist, st
