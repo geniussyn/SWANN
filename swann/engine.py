@@ -815,7 +815,8 @@ _RR_DD_OK = {}
 def _rerank_dists(Ik, alive, Xf, q, metric):
     """[n, nd] exact distances of rows Ik of Xf to the queries q, inf where not alive."""
     if (_RR_DD and Xf.dtype == torch.float16 and Xf.is_contiguous() and q.dtype == torch.float32
-            and Xf.shape[1] % 4 == 0 and 128 < Xf.shape[1] <= 8160 and Ik.numel() >= 16):
+            and Xf.shape[1] % 4 == 0 and (Xf.shape[1] == 128 or 128 < Xf.shape[1] <= 8160)
+            and Ik.numel() >= 16):
         ck = (int(Xf.shape[1]), int(metric), int(Ik.numel()))
         ok = _RR_DD_OK.get(ck)
         if ok is None and torch.cuda.is_current_stream_capturing():
@@ -839,11 +840,35 @@ def _rerank_dists_torch(Ik, alive, Xf, q, metric):
     return torch.where(alive, dd, torch.full_like(dd, float("inf")))
 
 
+# The tensor path is ~50 launches per chunk, and at 256 queries a chunk that was half
+# of the whole-set search time on the 128-dimensional corpora (batch 5000: 1.9 ms of
+# 3.4). Chunks are therefore groups of 256-row chunks, as many as keep the int64 sort
+# key within the bytes one 256-row chunk of the widest queue (V = L = 128) took, so
+# no tensor in the captured graph grows past what it was. Every operation is per
+# row -- the sort, the two top-k, the gathers, the distances (rerank_dd, or torch's
+# reduction, whose configuration depends on the row length only while d <= 8160; past
+# that torch may split a row over CTAs by grid size, so wider corpora keep 256) -- so
+# a row gets the same bits in any chunk; tests/test_kernel_paths.py checks it with
+# ties on every key. The trailing partial chunk is kept as it was.
+_RR_CHUNK_BYTES = 256 * 128 * 128 * 8
+_RR_GROUP_MAX_ROWS = None      # optional cap on the rows of a grouped chunk
+
+
+def _rerank_chunks(n, width, chunk, dim):
+    """[(start, end)] of the rerank's chunks for n queries of `width` queue entries."""
+    full = n - n % chunk
+    g = max(1, _RR_CHUNK_BYTES // max(1, width * 8 * chunk)) if dim <= 8160 else 1
+    if _RR_GROUP_MAX_ROWS:
+        g = max(1, min(g, _RR_GROUP_MAX_ROWS // chunk))
+    step = chunk * g
+    bounds = [(s, min(s + step, full)) for s in range(0, full, step)]
+    return bounds + [(s, min(s + chunk, n)) for s in range(full, n, chunk)]
+
+
 @torch.no_grad()
 def _rerank_tensor(ids, dist, Xf, Qv, k, depth, metric, chunk):
     out = torch.full((ids.shape[0], k), -1, dtype=torch.int32, device=ids.device)
-    for s in range(0, ids.shape[0], chunk):
-        e = min(s + chunk, ids.shape[0])
+    for s, e in _rerank_chunks(ids.shape[0], ids.shape[1], chunk, Xf.shape[1]):
         I, D = ids[s:e].long(), dist[s:e]
         ok = I >= 0
         # one node can sit in several branches, and in the 4-bit Tensor Core path with

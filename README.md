@@ -137,8 +137,10 @@ keys). `engine.reset_cache_workspace()` frees the kept tables.
 rows; an 8-warp split-K block for grids of at most one block per SM at d >= 2048),
 picked per launch from the grid size and d; `engine.ext().set_tccfg(c)` forces one
 (-1 = auto). All return the same queues bit for bit (`tests/test_kernel_paths.py`).
-The rerank's tensor path (L2 corpora, depth > 64) is replayed from CUDA graphs
-(`engine.rerank_graphs(False)` turns that off). `engine.defer_overflow_check(True)`
+The rerank's tensor path (L2 corpora, depth > 64, d not a multiple of 256) is replayed
+from CUDA graphs (`engine.rerank_graphs(False)` turns that off), in chunks of as many
+256-query groups as keep its sort key within one 256-query chunk at V = L = 128, and
+with the exact-distance kernel at d = 128 too: the same bits in fewer launches. `engine.defer_overflow_check(True)`
 moves the visited-overflow host read of `search` behind the rerank (off by default).
 
 **Tests.** `pytest tests/` (needs a GPU; every file skips without one).

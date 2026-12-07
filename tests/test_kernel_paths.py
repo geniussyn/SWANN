@@ -80,9 +80,9 @@ def test_tile_configs_agree(C, J, claim, eps):
             assert np.array_equal(a, b), f"cfg {cfg} differs from cfg 0 in {name}"
 
 
-@pytest.mark.parametrize("d", [132, 960, 1024, 4096])
+@pytest.mark.parametrize("d", [128, 132, 960, 1024, 4096])
 @pytest.mark.parametrize("metric", [E.METRIC_IP, E.METRIC_L2])
-@pytest.mark.parametrize("rows,nd", [(1, 16), (3, 10), (256, 32), (232, 128)])
+@pytest.mark.parametrize("rows,nd", [(1, 16), (3, 10), (256, 32), (232, 128), (768, 128)])
 def test_rerank_dd_is_torch(d, metric, rows, nd):
     g = torch.Generator(device=DEV).manual_seed(d + rows)
     Xf = torch.randn((5000, d), device=DEV, generator=g).half()
@@ -93,7 +93,7 @@ def test_rerank_dd_is_torch(d, metric, rows, nd):
     want = E._rerank_dists_torch(Ik, alive, Xf, q, metric)
     got = E._rerank_dists(Ik, alive, Xf, q, metric)
     assert torch.equal(got.view(torch.int32), want.view(torch.int32))
-    if 128 < d <= 8160 and rows * nd >= 16:      # where the kernel is taken, compare it directly
+    if (d == 128 or 128 < d <= 8160) and rows * nd >= 16:   # where the kernel is taken, compare it directly
         dd = E.ext().rerank_dd(Ik.contiguous(), alive.contiguous(), Xf, q.contiguous(), metric)
         assert torch.equal(dd.view(torch.int32), want.view(torch.int32))
 
@@ -117,3 +117,22 @@ def test_rerank_graph_equals_eager(metric):
             assert torch.equal(got, eager)
     finally:
         E.rerank_graphs(was)
+
+
+@pytest.mark.parametrize("d", [128, 960])
+@pytest.mark.parametrize("metric", [E.METRIC_IP, E.METRIC_L2])
+@pytest.mark.parametrize("Q,J,L,depth", [(5000, 1, 10, 32), (1000, 8, 64, 128), (2100, 32, 128, 64)])
+def test_rerank_grouped_chunks_equal_256(d, metric, Q, J, L, depth):
+    """The grouped chunks (<= 768 rows) return the bits of 256-row chunks, ties included:
+    narrow scores drawn from a few levels, so equal keys are everywhere."""
+    g = torch.Generator(device=DEV).manual_seed(Q + J)
+    n = 3000
+    Xf = torch.randn((n, d), device=DEV, generator=g).half()
+    Xf[1::7] = Xf[0::7][: Xf[1::7].shape[0]]                 # duplicate vectors: exact-distance ties
+    Qv = torch.randn((Q, d), device=DEV, generator=g)
+    ids = torch.randint(-1, n, (Q, J * L), device=DEV, generator=g, dtype=torch.int32)
+    dist = torch.randint(0, 6, (Q, J * L), device=DEV, generator=g).float() / 8
+    ref = torch.cat([E._rerank_tensor(ids[s:s + 256], dist[s:s + 256], Xf, Qv[s:s + 256], 10, depth, metric, 256)
+                     for s in range(0, Q, 256)])
+    got = E._rerank_tensor(ids, dist, Xf, Qv, 10, depth, metric, 256)
+    assert torch.equal(got, ref)

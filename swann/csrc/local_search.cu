@@ -3985,8 +3985,35 @@ static std::vector<int64_t> occupancy(int64_t dim, int64_t Dmax, int64_t L,
 // torch's inner-dim sum (ATen Reduce.cuh, fp32, d > 128, d % 4 == 0, d < 8192,
 // >= 16 outputs): 32 lanes an output, input vectorised by 4, lane l folds vectors
 // l, l+32, ... into four partials, partials combined 0+1+2+3, then a shfl_down
-// tree with offsets 1, 2, 4, 8, 16. The host side only takes this path for
-// shapes where that config is the one torch picks; the test compares bits.
+// tree with offsets 1, 2, 4, 8, 16. At d = 128 torch does not vectorise the input
+// (it does so only past 128): lane l holds elements l, l+32, l+64, l+96 in its
+// four partials (vt0 = 4), the same combine and the same tree (rr_dd128_kernel).
+// The host side only takes these paths for shapes where that config is the one
+// torch picks; the engine checks the first use of each shape bit for bit, and so
+// does the test.
+__device__ __forceinline__ float rr_term(float x, float q, int metric) {
+    if (metric == 1) { const float t = __fsub_rn(x, q); return __fmul_rn(t, t); }
+    return __fmul_rn(x, q);
+}
+__global__ void rr_dd128_kernel(const long long* __restrict__ Ik, const bool* __restrict__ alive,
+                                const __half* __restrict__ Xf, const float* __restrict__ Qv,
+                                int nrow, int nd, int metric, float* __restrict__ out) {
+    const int lane = threadIdx.x & 31;
+    const long long w = (long long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (w >= (long long)nrow * nd) return;
+    if (!alive[w]) { if (lane == 0) out[w] = __int_as_float(0x7f800000); return; }
+    const int r = (int)(w / nd);
+    const __half* x = Xf + (size_t)Ik[w] * 128;
+    const float* q = Qv + (size_t)r * 128;
+    float a0 = rr_term(__half2float(x[lane]),      __ldg(q + lane),      metric);
+    float a1 = rr_term(__half2float(x[lane + 32]), __ldg(q + lane + 32), metric);
+    float a2 = rr_term(__half2float(x[lane + 64]), __ldg(q + lane + 64), metric);
+    float a3 = rr_term(__half2float(x[lane + 96]), __ldg(q + lane + 96), metric);
+    a0 = __fadd_rn(__fadd_rn(__fadd_rn(a0, a1), a2), a3);
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1) a0 = __fadd_rn(a0, __shfl_down_sync(0xffffffffu, a0, o));
+    if (lane == 0) out[w] = metric == 1 ? a0 : __fsub_rn(1.f, a0);
+}
 __global__ void rr_dd_kernel(const long long* __restrict__ Ik, const bool* __restrict__ alive,
                              const __half* __restrict__ Xf, const float* __restrict__ Qv,
                              int nrow, int nd, int dim, int metric, float* __restrict__ out) {
@@ -4028,9 +4055,16 @@ at::Tensor rerank_dd(at::Tensor Ik, at::Tensor alive, at::Tensor Xf, at::Tensor 
     TORCH_CHECK(Xf.scalar_type() == at::kHalf && Xf.is_contiguous(), "Xf: contiguous fp16");
     TORCH_CHECK(Qv.scalar_type() == at::kFloat && Qv.is_contiguous() && Qv.size(0) == Ik.size(0) && Qv.size(1) == Xf.size(1), "Qv: contiguous fp32 [n, d]");
     const int n = Ik.size(0), nd = Ik.size(1), dim = Xf.size(1);
-    TORCH_CHECK(dim % 4 == 0 && dim > 128 && dim <= 8160, "rerank_dd: 128 < d <= 8160, d % 4 == 0");
+    TORCH_CHECK(dim % 4 == 0 && dim >= 128 && dim <= 8160, "rerank_dd: d = 128 or 128 < d <= 8160, d % 4 == 0");
     auto out = at::empty({n, nd}, Qv.options());
     const long long nw = (long long)n * nd;
+    if (nw && dim == 128) {
+        rr_dd128_kernel<<<(unsigned)((nw + 7) / 8), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+            (const long long*)Ik.data_ptr<int64_t>(), alive.data_ptr<bool>(), (const __half*)Xf.data_ptr<at::Half>(),
+            Qv.data_ptr<float>(), n, nd, (int)metric, out.data_ptr<float>());
+        C10_CUDA_CHECK(cudaGetLastError());
+        return out;
+    }
     if (nw) rr_dd_kernel<<<(unsigned)((nw + 7) / 8), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
         (const long long*)Ik.data_ptr<int64_t>(), alive.data_ptr<bool>(), (const __half*)Xf.data_ptr<at::Half>(),
         Qv.data_ptr<float>(), n, nd, dim, (int)metric, out.data_ptr<float>());
