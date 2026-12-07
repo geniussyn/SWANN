@@ -189,7 +189,7 @@ struct nib2 { unsigned char b; };      // four 2-bit values a byte
 // is +1 and a clear one -1; decoding is one XOR into the fp32 sign bit.
 struct nib1 { unsigned char b; };      // eight 1-bit signs a byte
 // One byte a value, offset-binary (q + 128). Read on the Tensor Core path by
-// int8 MMAs as stored, with no widening; on CUDA cores by load_narrow.
+// int8 MMAs as stored, with no widening; on CUDA cores by unpack_narrow.
 struct nib8 { unsigned char b; };
 
 template <typename T> struct Vec;
@@ -245,22 +245,46 @@ __device__ __forceinline__ const nib1* off_ptr<nib1>(const nib1* p, int base) {
     return p + (base >> 3);                    // base is a multiple of 32 here
 }
 
+// One lane's load, split from its unpacking so that team_dist can put several
+// loads in flight before it converts any of them: BYTES per load (16 for fp32
+// and fp16, Vec<T>::N * BITS / 8 for the narrow formats) held as 32-bit words.
+// A 16-byte load is one uint4; narrower ones are read a word at a time, as
+// before the split.
+template <typename T> struct RawBytes { static const int N = 16; };
+template <> struct RawBytes<nib4> { static const int N = 4; };
+template <> struct RawBytes<nib2> { static const int N = 4; };
+template <> struct RawBytes<nib1> { static const int N = 4; };
+template <> struct RawBytes<nib8> { static const int N = 8; };
+template <typename T> struct Raw { unsigned w[RawBytes<T>::N / 4]; };
+
 template <typename T>
-__device__ __forceinline__ void load_vec(const T* p, float* out);
+__device__ __forceinline__ Raw<T> load_raw(const T* p) {
+    Raw<T> r;
+    if constexpr (RawBytes<T>::N == 16) {
+        const uint4 v = *reinterpret_cast<const uint4*>(p);
+        r.w[0] = v.x; r.w[1] = v.y; r.w[2] = v.z; r.w[3] = v.w;
+    } else {
+        const unsigned* u = reinterpret_cast<const unsigned*>(p);
+        #pragma unroll
+        for (int j = 0; j < RawBytes<T>::N / 4; ++j) r.w[j] = u[j];
+    }
+    return r;
+}
+
+template <typename T>
+__device__ __forceinline__ void unpack_vec(const Raw<T>& r, float* out);
 
 template <>
-__device__ __forceinline__ void load_vec<float>(const float* p, float* out) {
-    const float4 v = *reinterpret_cast<const float4*>(p);
-    out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;
+__device__ __forceinline__ void unpack_vec<float>(const Raw<float>& r, float* out) {
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) out[i] = __uint_as_float(r.w[i]);
 }
 
 template <>
-__device__ __forceinline__ void load_vec<__half>(const __half* p, float* out) {
-    const uint4 raw = *reinterpret_cast<const uint4*>(p);
-    const __half2* h = reinterpret_cast<const __half2*>(&raw);
+__device__ __forceinline__ void unpack_vec<__half>(const Raw<__half>& r, float* out) {
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const float2 f = __half22float2(h[i]);
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&r.w[i]));
         out[2 * i] = f.x; out[2 * i + 1] = f.y;
     }
 }
@@ -280,7 +304,7 @@ __device__ __forceinline__ void load_vec<__half>(const __half* p, float* out) {
 // at 29.6 ms against fp16's 26.1: a quarter of the bytes and none of the
 // arithmetic, which is the trap the sign-code filter fell into as well.
 //
-// NIB_MAGIC_F is 1.5 * 2^23 exactly; `load_narrow` adds Narrow<T>::OFF to it to
+// NIB_MAGIC_F is 1.5 * 2^23 exactly; `unpack_narrow` adds Narrow<T>::OFF to it to
 // get the bias it subtracts. Defining it with the offset already folded in and
 // then adding OFF again maps 7 to -1 and -8 to 0 -- a kernel that runs clean and
 // returns recall 0 -- so the offset belongs at the one place that knows T.
@@ -288,52 +312,41 @@ __device__ __forceinline__ void load_vec<__half>(const __half* p, float* out) {
 #define NIB_MAGIC_F 12582912.0f
 
 template <typename T>
-__device__ __forceinline__ void load_narrow(const T* p, float* out) {
+__device__ __forceinline__ void unpack_narrow(const Raw<T>& r, float* out) {
     constexpr int B = Narrow<T>::BITS;
-    constexpr int N = Vec<T>::N;
-    constexpr int BYTES = N * B / 8;              // what one lane load covers
+    constexpr int PER = 32 / B;
+    constexpr int W = RawBytes<T>::N / 4;
     constexpr unsigned MASK = (1u << B) - 1u;
     const float bias = NIB_MAGIC_F + (float)Narrow<T>::OFF;
-    if (BYTES == 2) {                             // folded: BYTES is constexpr
-        const unsigned w = *reinterpret_cast<const unsigned short*>(p);
+    #pragma unroll
+    for (int j = 0; j < W; ++j) {
+        const unsigned w = r.w[j];
         #pragma unroll
-        for (int i = 0; i < N; ++i)
-            out[i] = __int_as_float(NIB_MAGIC_U | ((w >> (B * i)) & MASK)) - bias;
-    } else {
-        constexpr int PER = 32 / B;
-        constexpr int W = BYTES / 4;
-        const unsigned* u = reinterpret_cast<const unsigned*>(p);
-        #pragma unroll
-        for (int j = 0; j < W; ++j) {
-            const unsigned w = u[j];
-            #pragma unroll
-            for (int i = 0; i < PER; ++i)
-                out[j * PER + i] =
-                    __int_as_float(NIB_MAGIC_U | ((w >> (B * i)) & MASK)) - bias;
-        }
+        for (int i = 0; i < PER; ++i)
+            out[j * PER + i] = __int_as_float(NIB_MAGIC_U | ((w >> (B * i)) & MASK)) - bias;
     }
 }
 
 template <>
-__device__ __forceinline__ void load_vec<nib4>(const nib4* p, float* out) {
-    load_narrow<nib4>(p, out);
+__device__ __forceinline__ void unpack_vec<nib4>(const Raw<nib4>& r, float* out) {
+    unpack_narrow<nib4>(r, out);
 }
 
 template <>
-__device__ __forceinline__ void load_vec<nib2>(const nib2* p, float* out) {
-    load_narrow<nib2>(p, out);
+__device__ __forceinline__ void unpack_vec<nib2>(const Raw<nib2>& r, float* out) {
+    unpack_narrow<nib2>(r, out);
 }
 
 template <>
-__device__ __forceinline__ void load_vec<nib8>(const nib8* p, float* out) {
-    load_narrow<nib8>(p, out);
+__device__ __forceinline__ void unpack_vec<nib8>(const Raw<nib8>& r, float* out) {
+    unpack_narrow<nib8>(r, out);
 }
 
 // -1.0f is 0xBF800000; XOR-ing bit i into the sign position flips it to +1.0f
 // when the bit is set. Two integer ops a value, no conversion.
 template <>
-__device__ __forceinline__ void load_vec<nib1>(const nib1* p, float* out) {
-    const unsigned w = *reinterpret_cast<const unsigned*>(p);
+__device__ __forceinline__ void unpack_vec<nib1>(const Raw<nib1>& r, float* out) {
+    const unsigned w = r.w[0];
     #pragma unroll
     for (int i = 0; i < 32; ++i)
         out[i] = __uint_as_float(0xBF800000u ^ (((w >> i) & 1u) << 31));
@@ -499,15 +512,47 @@ __device__ __forceinline__ float qval(__half v) { return __half2float(v); }
 __device__ __forceinline__ void  qstore(float*  p, float v) { *p = v; }
 __device__ __forceinline__ void  qstore(__half* p, float v) { *p = __float2half(v); }
 
+#ifndef TD_U
+#define TD_U 4                      // loads in flight per lane in team_dist (fp32, fp16)
+#endif
+#ifndef TD_UN
+#define TD_UN 4                     // the same for the packed formats
+#endif
 template <int TEAM, typename XT, typename QT>
 __device__ __forceinline__ float team_dist(const QT* __restrict__ q,
                                            const XT* __restrict__ x,
                                            int dim, int metric, int lane, unsigned tmask,
                                            float sc = 1.f) {
     constexpr int V = Vec<XT>::N;
+    // Memory-level parallelism: a lane's loads are independent of one another,
+    // but a loop that loads and then accumulates keeps only one of them in
+    // flight, so a 3072-d fp16 row was 12 dependent round trips a lane -- at
+    // small batch, with few blocks resident, nothing else hides them. The main
+    // loop issues U loads before it unpacks any and then accumulates them in
+    // the order the plain loop would (the same bases, the same i), so every
+    // distance is bit for bit what it was. It takes only groups whose U
+    // vectors are all whole and in range; the plain loop finishes the rest.
+    constexpr int U = Narrow<XT>::BITS ? TD_UN : TD_U;
+    constexpr int STEP = TEAM * V;
     float acc = 0.f, buf[V];
-    for (int base = lane * V; base < dim; base += TEAM * V) {
-        load_vec<XT>(off_ptr<XT>(x, base), buf);
+    int base = lane * V;
+    for (; base + (U - 1) * STEP + V <= dim; base += U * STEP) {
+        Raw<XT> r[U];
+        #pragma unroll
+        for (int u = 0; u < U; ++u) r[u] = load_raw<XT>(off_ptr<XT>(x, base + u * STEP));
+        #pragma unroll
+        for (int u = 0; u < U; ++u) {
+            unpack_vec<XT>(r[u], buf);
+            #pragma unroll
+            for (int i = 0; i < V; ++i) {
+                const float qi = qval(q[base + u * STEP + i]);
+                if (metric == METRIC_IP) acc += qi * buf[i];
+                else { const float df = qi - sc * buf[i]; acc += df * df; }
+            }
+        }
+    }
+    for (; base < dim; base += STEP) {
+        unpack_vec<XT>(load_raw<XT>(off_ptr<XT>(x, base)), buf);
         #pragma unroll
         for (int i = 0; i < V; ++i) {
             if (Narrow<XT>::BITS == 0 && base + i >= dim) break;   // nib4 needs d % 32 == 0
