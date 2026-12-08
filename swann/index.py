@@ -249,7 +249,7 @@ class Index:
         t = self.codes
         Qr = E.rotate_queries(self.lift_queries(Q), t["rot"])
         ids, dist, st = E.search(t["codes"], self.G, Qr, seeds, metric=E.METRIC_IP,
-                                 xscale=t["scale"], xbits=4, **common)
+                                 xscale=t["scale"], xbits=4, merge=not cfg.rerank, **common)
         if not cfg.rerank:
             return ids, dist
         ids = E.rerank(st, self.X16, Q, k=k, depth=max(cfg.rerank, k), metric=self._m)

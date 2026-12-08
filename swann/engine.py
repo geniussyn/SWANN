@@ -1002,8 +1002,13 @@ def search(X, G, Qv, seeds, k=10, L=16, B=16, metric=METRIC_IP, team_size=None,
            policy=POLICY_BEST, stop_eps=-1.0, shared_cache=False,
            shared_bound=False, exclusive=False, stall_patience=0, crowd_frac=0.0,
            elide_visited=False, chunk=0, codes=None, deg=None, xscale=None,
-           xbits=4, claim="evaluation", cache_slots=None):
+           xbits=4, claim="evaluation", cache_slots=None, merge=True):
     """init -> advance(budget) -> per-branch best-k -> merged top-k. One shot.
+
+    `merge=False` skips the per-branch best-k and the merge and returns
+    (None, None, state): for callers that rerank the state's queues and would
+    throw the merged top-k away (the 4-bit path), it is two to three launches
+    less per search, and the rerank reads the same state either way.
 
     `deg` is (deg[N], max_deg) from `graph_degrees(G)`; pass `deg="auto"` to
     derive it here. It is a cost, not an answer: the top-k is identical with and
@@ -1038,6 +1043,8 @@ def search(X, G, Qv, seeds, k=10, L=16, B=16, metric=METRIC_IP, team_size=None,
             _defer_check(st)
         else:
             st.check()
+    if not merge:
+        return None, None, st
     bi, bd = branch_topk(st, k)
     ids, dist = merge_branches(bi, bd, k)
     return ids, dist, st

@@ -188,8 +188,8 @@ class Searcher:
             ids, _, st = E.search(self.Xs, self.G, Qs, seeds, metric=self.metric, **kw)
             return ids, st
         Qr = E.rotate_queries(self.lift(Qs), self.rot)
-        ids, _, st = E.search(self.Xs, self.G, Qr, seeds, metric=E.METRIC_IP,
-                              xscale=self.xs, xbits=4, **kw)
+        _, _, st = E.search(self.Xs, self.G, Qr, seeds, metric=E.METRIC_IP,
+                            xscale=self.xs, xbits=4, merge=False, **kw)
         ids = E.rerank(st, self.Xr, Qs, k=self.k, depth=depth, metric=self.metric)
         return ids, st
 
