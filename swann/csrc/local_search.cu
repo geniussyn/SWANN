@@ -3766,18 +3766,25 @@ rerank_kernel(const int* __restrict__ ids, const float* __restrict__ dist, int n
         if (lane == 0) { rd[c] = (id >= 0) ? 1.f - acc : FLT_MAX; ri[c] = id; }
     }
     __syncthreads();
-    // 4) k best of the head by exact distance (ties by id), selection in thread 0
-    if (tid == 0) {
-        for (int o = 0; o < k; ++o) {
-            int best = -1;
-            for (int c = 0; c < nd; ++c) {
-                if (ri[c] < 0 || rd[c] == FLT_MAX) continue;
-                if (best < 0 || rd[c] < rd[best] || (rd[c] == rd[best] && ri[c] < ri[best])) best = c;
-            }
-            out_ids[(size_t)q * k + o] = best >= 0 ? ri[best] : -1;
-            out_d[(size_t)q * k + o]   = best >= 0 ? rd[best] : FLT_MAX;
-            if (best >= 0) rd[best] = FLT_MAX;
+    // 4) k best of the head by exact distance (ties by id). Thread 0 used to select them
+    //    one at a time (k scans of the head: half of a batch-1 rerank); here thread c ranks
+    //    candidate c among the valid ones in the same order -- (distance, id), ids distinct
+    //    after the dedup -- which is the scan's output for every finite distance.
+    if (tid < nd) {
+        const float dc = rd[tid]; const int ic = ri[tid];
+        const bool valid = ic >= 0 && dc != FLT_MAX;
+        int r = 0, nv = 0;
+        for (int c = 0; c < nd; ++c) {
+            const float dj = rd[c]; const int ij = ri[c];
+            if (ij < 0 || dj == FLT_MAX) continue;
+            nv += 1;
+            r += (dj < dc) || (dj == dc && ij < ic);
         }
+        if (valid && r < k) { out_ids[(size_t)q * k + r] = ic; out_d[(size_t)q * k + r] = dc; }
+        if (tid == 0)
+            for (int o = nv; o < k; ++o) { out_ids[(size_t)q * k + o] = -1; out_d[(size_t)q * k + o] = FLT_MAX; }
+    } else if (nd == 0 && tid == 0) {
+        for (int o = 0; o < k; ++o) { out_ids[(size_t)q * k + o] = -1; out_d[(size_t)q * k + o] = FLT_MAX; }
     }
 }
 
