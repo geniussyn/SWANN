@@ -3982,7 +3982,8 @@ static std::vector<int64_t> tc_occupancy(int64_t cfg, int64_t dim, int64_t Dmax,
                    : (const void*)advance_tc_kernel<32, nib4, 0>;
     const size_t shm = shmem_advance((int)dim, (int)Dmax, (int)L, sizeof(short)) + shmem_tc4((int)dim, (int)Dmax);
     const int nthr = cfg == 3 ? TcCfg<3>::NW * 32 : BLOCK;
-    C10_CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shm));
+    // only raise the opt-in limit (never lower it below what a later launch with a longer L needs)
+    if (shm > 48u * 1024u) C10_CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shm));
     cudaFuncAttributes at{};
     C10_CUDA_CHECK(cudaFuncGetAttributes(&at, fn));
     int blocks = 0;
