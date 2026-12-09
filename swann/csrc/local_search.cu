@@ -894,7 +894,7 @@ __device__ __forceinline__ void mma_u8(int* c, unsigned a0, unsigned a1, unsigne
 // A prefetch changes no value: results are bit for bit the same either way.
 #define PFC_MB   32
 #define PFC_MINB 16
-#define PFC_CFG  15                 // bit c: TcCfg instance c has the prefetch compiled in
+#define PFC_CFG  127                // bit c: TcCfg instance c has the prefetch compiled in
 __constant__ int c_pfc_nsm = 108;   // the device's SM count, set by the host (set_pfc_nsm)
 __constant__ int c_pfc_mask = 1;    // bit c: TcCfg instance c prefetches (set_pfc)
 __constant__ long long c_pfc_bytes = (long long)PFC_MB * 1024 * 1024;   // footprint cap (set_pfc)
@@ -965,6 +965,8 @@ __device__ __forceinline__ void tc8_loop(int* c, const uint4* pa, const uint4* p
 //   0: 8 blocks/SM (64 regs), plain loop    -- d <= 1024 at full occupancy
 //   1: 4 blocks/SM (128 regs), 8-deep pipe  -- d >= 2048 (smem caps it at ~6 anyway)
 //   2: 3 blocks/SM (168 regs), 8-deep pipe, 2 accumulators -- grids that fit in 3 blocks/SM
+//   4: 6 blocks/SM (80 regs), 4-deep pipe; 5: 8 blocks/SM (64 regs), plain loop;
+//   6: 8 blocks/SM (64 regs), 2-deep pipe -- 4..6 run cfg 1's fast control loop
 //   3: wide block (NW = 8 warps, 1 block/SM) for grids of at most one block per SM
 //      at d >= 2048: the first BLOCK threads run every control phase exactly as
 //      before; the extra warps only join the gather, where a tile is split over k
@@ -976,6 +978,15 @@ template <> struct TcCfg<0> { static const int RES = 8, P = 0, NACC = 1, NW = 4,
 template <> struct TcCfg<1> { static const int RES = 4, P = 8, NACC = 1, NW = 4, FAST = 1; };
 template <> struct TcCfg<2> { static const int RES = 3, P = 8, NACC = 2, NW = 4, FAST = 1; };
 template <> struct TcCfg<3> { static const int RES = 1, P = 8, NACC = 1, NW = 8, FAST = 1; };
+// Higher-residency instances for GPUs whose DRAM needs more bytes in flight per SM than
+// 4 blocks of cfg 1 keep (H100 / B200 class): more resident blocks overlap one block's
+// control phases (rank sort, merge, parent selection) with the others' gathers. Same
+// fast control loop as cfg 1 (advance_fast0); only the register budget and the depth
+// of the code-row preload ring differ, so results are bit for bit those of cfg 1.
+template <> struct TcCfg<4> { static const int RES = 6, P = 4, NACC = 1, NW = 4, FAST = 1; };
+template <> struct TcCfg<5> { static const int RES = 8, P = 0, NACC = 1, NW = 4, FAST = 1; };
+template <> struct TcCfg<6> { static const int RES = 8, P = 2, NACC = 1, NW = 4, FAST = 1; };
+#define TC_NCFG 7
 #define TC3_MINB 16      // cfg 3: a lone block gains nothing from the extra warps (measured Q = 1)
 #define TC3_MIND 2048    // cfg 3: the wide block only pays where the tile's k-loop is long
 // One warp, a k-range of the int8 tile: the partial sums of tc8_tile over
@@ -3315,7 +3326,7 @@ void advance_tc_kernel(const XT* __restrict__ X,
         // the table during selection and take advance_body, out of line so that it
         // does not cost the fast loop registers.
         if (tc4 == 2 && (policy != POLICY_ROUND_ROBIN || V <= 1) && !(exclusive >= 2 && Hc > 0)) {
-            if constexpr (CFG == 1) advance_fast0<TEAM, XT, true, CFG>(X, G, Qv, ids, dist, expd, lin, visited, counters, dim, D, J, L, H, metric, delta, max_expansions, policy, V, stop_eps, kstop, cache_id, cache_d, Hc, bound, cache_epoch, exclusive, stall_patience, crowd_frac, active, codes, alpha, cmu, cwords, cmargin, deg, Dmax, xscale, tc4);
+            if constexpr (CFG == 1 || CFG >= 4) advance_fast0<TEAM, XT, true, CFG>(X, G, Qv, ids, dist, expd, lin, visited, counters, dim, D, J, L, H, metric, delta, max_expansions, policy, V, stop_eps, kstop, cache_id, cache_d, Hc, bound, cache_epoch, exclusive, stall_patience, crowd_frac, active, codes, alpha, cmu, cwords, cmargin, deg, Dmax, xscale, tc4);
             else                    advance_fast<TEAM, XT, true, CFG>(X, G, Qv, ids, dist, expd, lin, visited, counters, dim, D, J, L, H, metric, delta, max_expansions, policy, V, stop_eps, kstop, cache_id, cache_d, Hc, bound, cache_epoch, exclusive, stall_patience, crowd_frac, active, codes, alpha, cmu, cwords, cmargin, deg, Dmax, xscale, tc4);
         } else {
             advance_body_ni<TEAM, XT, true, CFG>(X, G, Qv, ids, dist, expd, lin, visited, counters, dim, D, J, L, H, metric, delta, max_expansions, policy, V, stop_eps, kstop, cache_id, cache_d, Hc, bound, cache_epoch, exclusive, stall_patience, crowd_frac, active, codes, alpha, cmu, cwords, cmargin, deg, Dmax, xscale, tc4);
@@ -3350,7 +3361,7 @@ static void set_tc4(int64_t on) {
 // mb > 0 caps the footprint at mb MB, mb <= 0 at -mb x the device's L2 size (mb = 0: 1 x L2).
 // set_pfc(1, 32) is the default. Returns the cap in bytes.
 static int64_t set_pfc(int64_t mask, double mb) {
-    TORCH_CHECK(mask >= 0 && mask <= 15, "set_pfc: mask 0..15 (bit c = TcCfg c)");
+    TORCH_CHECK(mask >= 0 && mask < (1 << TC_NCFG), "set_pfc: mask 0..127 (bit c = TcCfg c)");
     long long cap;
     if (mb > 0) cap = (long long)(mb * 1024.0 * 1024.0);
     else {
@@ -3364,7 +3375,7 @@ static int64_t set_pfc(int64_t mask, double mb) {
     return (int64_t)cap;
 }
 static int g_tccfg = -1;
-static void set_tccfg(int64_t c) { TORCH_CHECK(c >= -1 && c <= 3, "set_tccfg: -1 (auto), 0, 1, 2 or 3"); g_tccfg = (int)c; }
+static void set_tccfg(int64_t c) { TORCH_CHECK(c >= -1 && c < TC_NCFG, "set_tccfg: -1 (auto) or 0..6"); g_tccfg = (int)c; }
 static int device_sms() {
     static int cache[64] = {0};
     int dev = 0, n = 0;
@@ -3625,7 +3636,8 @@ void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
                        : team_size == 16 ? &advance_tc_kernel<16, T, C> : &advance_tc_kernel<32, T, C>)
         KernNib4 k4 = nullptr; KernNib8 k8 = nullptr;
         if (xbits == 8) k8 = TC_PICK(nib8, 0);
-        else k4 = cfg == 3 ? TC_PICK(nib4, 3) : cfg == 2 ? TC_PICK(nib4, 2) : cfg == 1 ? TC_PICK(nib4, 1) : TC_PICK(nib4, 0);
+        else k4 = cfg == 6 ? TC_PICK(nib4, 6) : cfg == 5 ? TC_PICK(nib4, 5) : cfg == 4 ? TC_PICK(nib4, 4)
+                : cfg == 3 ? TC_PICK(nib4, 3) : cfg == 2 ? TC_PICK(nib4, 2) : cfg == 1 ? TC_PICK(nib4, 1) : TC_PICK(nib4, 0);
 #undef TC_PICK
         const int nthr = cfg == 3 ? TcCfg<3>::NW * 32 : BLOCK;
         set_pfc_nsm();
@@ -3960,6 +3972,23 @@ static void set_trace(torch::Tensor buf, torch::Tensor counter) {
 // -- threads (1536 / BLOCK), shared memory (the SM's carveout / shmem_advance)
 // or registers (regs_per_SM / (numRegs * BLOCK)) -- and only
 // cudaOccupancyMaxActiveBlocksPerMultiprocessor settles it.
+// Resident blocks per SM of the 4-bit Tensor Core search kernel (team 32) for one TcCfg at
+// (dim, Dmax, L): [blocks/SM, registers/thread, local (spill) bytes/thread, static smem, dynamic smem].
+static std::vector<int64_t> tc_occupancy(int64_t cfg, int64_t dim, int64_t Dmax, int64_t L) {
+    TORCH_CHECK(cfg >= 0 && cfg < TC_NCFG, "tc_occupancy: cfg 0..6");
+    const void* fn = cfg == 6 ? (const void*)advance_tc_kernel<32, nib4, 6> : cfg == 5 ? (const void*)advance_tc_kernel<32, nib4, 5>
+                   : cfg == 4 ? (const void*)advance_tc_kernel<32, nib4, 4> : cfg == 3 ? (const void*)advance_tc_kernel<32, nib4, 3>
+                   : cfg == 2 ? (const void*)advance_tc_kernel<32, nib4, 2> : cfg == 1 ? (const void*)advance_tc_kernel<32, nib4, 1>
+                   : (const void*)advance_tc_kernel<32, nib4, 0>;
+    const size_t shm = shmem_advance((int)dim, (int)Dmax, (int)L, sizeof(short)) + shmem_tc4((int)dim, (int)Dmax);
+    const int nthr = cfg == 3 ? TcCfg<3>::NW * 32 : BLOCK;
+    C10_CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shm));
+    cudaFuncAttributes at{};
+    C10_CUDA_CHECK(cudaFuncGetAttributes(&at, fn));
+    int blocks = 0;
+    C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, nthr, shm));
+    return {blocks, at.numRegs, (int64_t)at.localSizeBytes, (int64_t)at.sharedSizeBytes, (int64_t)shm};
+}
 static std::vector<int64_t> occupancy(int64_t dim, int64_t Dmax, int64_t L,
                                       int64_t team_size, int64_t xbits,
                                       const std::string& dtype) {
@@ -4107,7 +4136,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     mod.def("advance",     &advance,     "advance each branch by delta expansions");
     mod.def("rerank_fused", &rerank_fused, "dedup + narrow top-depth + fp16 rescore + top-k, one block per query");
     mod.def("set_pfc",     &set_pfc,     "L2 prefetch gate: set_pfc(mask, mb); mask bit c = TcCfg c prefetches, mb > 0 cap in MB, <= 0 a multiple of the L2 size; default (1, 32)");
-    mod.def("set_tccfg",   &set_tccfg,   "Tensor Core tile configuration of the 4-bit int8-MMA path: -1 auto (by grid and d), 0..3 force one (TcCfg)");
+    mod.def("set_tccfg",   &set_tccfg,   "Tensor Core tile configuration of the 4-bit int8-MMA path: -1 auto (by grid and d), 0..6 force one (TcCfg)");
+    mod.def("tc_occupancy", &tc_occupancy, "[blocks/SM, regs, spill bytes, static smem, dynamic smem] of the 4-bit TC search kernel (team 32) for one TcCfg");
     mod.def("set_tc4",     &set_tc4,     "4-bit expansion on Tensor Cores: 0 off, 1 int4 MMA (native on sm_80), 2 int8 MMA (native on sm_80/90/120), 3 SynQ with __dp4a, 5 SynQ on FP16 MMAs");
     mod.def("merge_branches", &merge_branches,
             "dedup by id and take the k nearest, one block per query");
