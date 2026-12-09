@@ -23,6 +23,8 @@
 
 #include <torch/extension.h>
 #include <vector>
+#include <map>
+#include <tuple>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_fp16.h>
@@ -3375,6 +3377,8 @@ static int64_t set_pfc(int64_t mask, double mb) {
     return (int64_t)cap;
 }
 static int g_tccfg = -1;
+static int g_last_tccfg = -1;   // the TcCfg of the last 4-bit int8-MMA advance launch (last_tccfg)
+static int64_t last_tccfg() { return g_last_tccfg; }
 static void set_tccfg(int64_t c) { TORCH_CHECK(c >= -1 && c < TC_NCFG, "set_tccfg: -1 (auto) or 0..6"); g_tccfg = (int)c; }
 static int device_sms() {
     static int cache[64] = {0};
@@ -3408,6 +3412,24 @@ static inline size_t shmem_advance(int dim, int Dmax, int L, size_t qb) {
          + (size_t)L * (4 + 4 + 1 + 1 + 4 + 4 + 1 + 1)   // s_* and n_*
          + (size_t)nsort * (4 + 4 + 1)                   // c_*
          + (size_t)nsort * (4 + 4 + 1);                  // the probe results
+}
+
+// Resident blocks an SM of the cfg 4 instance (6-block, 4-deep ring) for this team size
+// and dynamic shared memory, cached per (device, team, smem).
+#define TC4_MINRES 6
+static int tc4_resident(int team, size_t shm) {
+    static std::map<std::tuple<int, int, size_t>, int> memo;
+    int dev = 0; C10_CUDA_CHECK(cudaGetDevice(&dev));
+    const auto key = std::make_tuple(dev, team, shm);
+    const auto it = memo.find(key);
+    if (it != memo.end()) return it->second;
+    const void* fn = team == 4 ? (const void*)advance_tc_kernel<4, nib4, 4> : team == 8 ? (const void*)advance_tc_kernel<8, nib4, 4>
+                   : team == 16 ? (const void*)advance_tc_kernel<16, nib4, 4> : (const void*)advance_tc_kernel<32, nib4, 4>;
+    int blocks = 0;
+    if (shm > 48u * 1024u) C10_CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shm));
+    C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, BLOCK, shm));
+    memo[key] = blocks;
+    return blocks;
 }
 
 #define DISPATCH_T(T, TEAMVAR, KERNEL, GRID, SHMEM, STREAM, XPTR, ...)                 \
@@ -3615,9 +3637,13 @@ void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
         // Tile configuration (see TcCfg), SynQ on int8 MMAs over 4-bit codes only;
         // every other Tensor Core form runs cfg 0. A grid of at most one block an
         // SM at d >= 2048 takes the wide block; a grid that fits in three blocks an
-        // SM loses nothing to the deep 3-block kernel; past that, wide rows (which
-        // shared memory already holds to ~6 blocks an SM) take the 4-block one and
-        // narrow rows keep 8 blocks.
+        // SM loses nothing to the deep 3-block kernel; past that, wide rows take the
+        // 4-block one -- or, where shared memory and registers let the 6-block cfg 4
+        // keep at least TC4_MINRES blocks an SM resident (228 KB-smem parts: H100,
+        // B200), cfg 4, whose extra resident blocks overlap one block's control phases
+        // with the others' gathers (measured on H100 at d = 3072/4096: 4-11% faster;
+        // on a part whose smem holds 5 blocks it only ties cfg 1, which stays) -- and
+        // narrow rows keep 8 blocks. Every cfg computes the same values.
         int cfg = 0;
         if (tc4 == 2 && xbits == 4) {
             cfg = g_tccfg;
@@ -3626,7 +3652,9 @@ void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
                 cfg = (blocks <= (long long)device_sms() && blocks >= TC3_MINB && dim >= TC3_MIND
                        && shm + sizeof(int) * 3 * MAXD + 1024 <= 48u * 1024u) ? 3
                     : blocks <= 3ll * device_sms() ? 2 : (dim >= 2048 ? 1 : 0);
+                if (cfg == 1 && blocks > 4ll * device_sms() && tc4_resident((int)team_size, shm) >= TC4_MINRES) cfg = 4;
             }
+            g_last_tccfg = cfg;
         }
         TORCH_CHECK(team_size == 4 || team_size == 8 || team_size == 16 || team_size == 32,
                     "team_size must be 4, 8, 16 or 32");
@@ -4138,6 +4166,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     mod.def("rerank_fused", &rerank_fused, "dedup + narrow top-depth + fp16 rescore + top-k, one block per query");
     mod.def("set_pfc",     &set_pfc,     "L2 prefetch gate: set_pfc(mask, mb); mask bit c = TcCfg c prefetches, mb > 0 cap in MB, <= 0 a multiple of the L2 size; default (1, 32)");
     mod.def("set_tccfg",   &set_tccfg,   "Tensor Core tile configuration of the 4-bit int8-MMA path: -1 auto (by grid and d), 0..6 force one (TcCfg)");
+    mod.def("last_tccfg",  &last_tccfg,  "TcCfg of the last 4-bit int8-MMA advance launch (-1: none yet)");
     mod.def("tc_occupancy", &tc_occupancy, "[blocks/SM, regs, spill bytes, static smem, dynamic smem] of the 4-bit TC search kernel (team 32) for one TcCfg");
     mod.def("set_tc4",     &set_tc4,     "4-bit expansion on Tensor Cores: 0 off, 1 int4 MMA (native on sm_80), 2 int8 MMA (native on sm_80/90/120), 3 SynQ with __dp4a, 5 SynQ on FP16 MMAs");
     mod.def("merge_branches", &merge_branches,
