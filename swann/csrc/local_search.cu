@@ -886,13 +886,18 @@ __device__ __forceinline__ void mma_u8(int* c, unsigned a0, unsigned a1, unsigne
 //
 // L2 prefetch: right after the probe says a neighbour is fresh (this branch
 // claimed it, or nobody could), prefetch.global.L2 its code row, so the row is on
-// its way while the rest of the decide phase runs. Only on TcCfg instances in
-// PFC_CFG, and only while resident blocks x 64 rows x row bytes <= PFC_MB MB of L2
-// and the grid has at least PFC_MINB blocks (else it evicts what it fetches).
+// its way while the rest of the decide phase runs. Compiled into every TcCfg
+// instance (PFC_CFG); at run time only on the instances in c_pfc_mask, and only
+// while resident blocks x 64 rows x row bytes <= c_pfc_bytes of L2 and the grid has
+// at least PFC_MINB blocks (else it evicts what it fetches). Defaults (mask 1 =
+// cfg 0 only, 32 MB) are the previous compile-time gate; set_pfc changes both.
+// A prefetch changes no value: results are bit for bit the same either way.
 #define PFC_MB   32
 #define PFC_MINB 16
-#define PFC_CFG  1                  // bit c: TcCfg instance c prefetches
+#define PFC_CFG  15                 // bit c: TcCfg instance c has the prefetch compiled in
 __constant__ int c_pfc_nsm = 108;   // the device's SM count, set by the host (set_pfc_nsm)
+__constant__ int c_pfc_mask = 1;    // bit c: TcCfg instance c prefetches (set_pfc)
+__constant__ long long c_pfc_bytes = (long long)PFC_MB * 1024 * 1024;   // footprint cap (set_pfc)
 __device__ __forceinline__ void pfc_row(const unsigned char* a, int bytes) {
     for (int o = 0; o < bytes; o += 128) asm volatile("prefetch.global.L2 [%0];" :: "l"(a + o));
 }
@@ -1244,7 +1249,7 @@ __device__ __forceinline__ void advance_body(const XT* __restrict__ X,
         const long long nb = active ? (long long)gridDim.x : (long long)gridDim.x * gridDim.y;
         const long long rmax = (long long)TcCfg<CFG>::RES * c_pfc_nsm;
         const long long res = nb < rmax ? nb : rmax;
-        pfon = res * 64ll * (long long)(dim >> 1) <= (long long)PFC_MB * 1024 * 1024 && nb >= PFC_MINB;
+        pfon = ((c_pfc_mask >> CFG) & 1) && res * 64ll * (long long)(dim >> 1) <= c_pfc_bytes && nb >= PFC_MINB;
     }
     __shared__ float s_tlo, s_tdel, s_tred[2][BLOCK / 32];
     __shared__ unsigned long long s_tsum;
@@ -2273,7 +2278,7 @@ __device__ __forceinline__ void advance_fast(const XT* __restrict__ X,
         const long long nb = active ? (long long)gridDim.x : (long long)gridDim.x * gridDim.y;
         const long long rmax = (long long)TcCfg<CFG>::RES * c_pfc_nsm;
         const long long res = nb < rmax ? nb : rmax;
-        pfon = res * 64ll * (long long)(dim >> 1) <= (long long)PFC_MB * 1024 * 1024 && nb >= PFC_MINB;
+        pfon = ((c_pfc_mask >> CFG) & 1) && res * 64ll * (long long)(dim >> 1) <= c_pfc_bytes && nb >= PFC_MINB;
     }
     __shared__ float s_tlo, s_tdel, s_tred[2][BLOCK / 32];
     __shared__ unsigned long long s_tsum;
@@ -2841,7 +2846,7 @@ __device__ __forceinline__ void advance_fast0(const XT* __restrict__ X,
         const long long nb = active ? (long long)gridDim.x : (long long)gridDim.x * gridDim.y;
         const long long rmax = (long long)TcCfg<CFG>::RES * c_pfc_nsm;
         const long long res = nb < rmax ? nb : rmax;
-        pfon = res * 64ll * (long long)(dim >> 1) <= (long long)PFC_MB * 1024 * 1024 && nb >= PFC_MINB;
+        pfon = ((c_pfc_mask >> CFG) & 1) && res * 64ll * (long long)(dim >> 1) <= c_pfc_bytes && nb >= PFC_MINB;
     }
     __shared__ float s_tlo, s_tdel, s_tred[2][BLOCK / 32];
     __shared__ unsigned long long s_tsum;
@@ -3341,6 +3346,23 @@ static void set_tc4(int64_t on) {
 }
 // Tensor Core tile configuration of the int8-MMA 4-bit path: -1 auto (by grid size
 // and d, in `advance`), else force one of TcCfg 0..3.
+// L2 prefetch gate (see c_pfc_mask): mask = TcCfg instances that prefetch (bit c = cfg c);
+// mb > 0 caps the footprint at mb MB, mb <= 0 at -mb x the device's L2 size (mb = 0: 1 x L2).
+// set_pfc(1, 32) is the default. Returns the cap in bytes.
+static int64_t set_pfc(int64_t mask, double mb) {
+    TORCH_CHECK(mask >= 0 && mask <= 15, "set_pfc: mask 0..15 (bit c = TcCfg c)");
+    long long cap;
+    if (mb > 0) cap = (long long)(mb * 1024.0 * 1024.0);
+    else {
+        int dev = 0, l2 = 0; C10_CUDA_CHECK(cudaGetDevice(&dev));
+        C10_CUDA_CHECK(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev));
+        cap = (long long)((mb < 0 ? -mb : 1.0) * (double)l2);
+    }
+    const int m = (int)mask;
+    C10_CUDA_CHECK(cudaMemcpyToSymbol(c_pfc_mask, &m, sizeof(int)));
+    C10_CUDA_CHECK(cudaMemcpyToSymbol(c_pfc_bytes, &cap, sizeof(long long)));
+    return (int64_t)cap;
+}
 static int g_tccfg = -1;
 static void set_tccfg(int64_t c) { TORCH_CHECK(c >= -1 && c <= 3, "set_tccfg: -1 (auto), 0, 1, 2 or 3"); g_tccfg = (int)c; }
 static int device_sms() {
@@ -4084,6 +4106,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     mod.def("init_states", &init_states, "initialise per-branch search states");
     mod.def("advance",     &advance,     "advance each branch by delta expansions");
     mod.def("rerank_fused", &rerank_fused, "dedup + narrow top-depth + fp16 rescore + top-k, one block per query");
+    mod.def("set_pfc",     &set_pfc,     "L2 prefetch gate: set_pfc(mask, mb); mask bit c = TcCfg c prefetches, mb > 0 cap in MB, <= 0 a multiple of the L2 size; default (1, 32)");
     mod.def("set_tccfg",   &set_tccfg,   "Tensor Core tile configuration of the 4-bit int8-MMA path: -1 auto (by grid and d), 0..3 force one (TcCfg)");
     mod.def("set_tc4",     &set_tc4,     "4-bit expansion on Tensor Cores: 0 off, 1 int4 MMA (native on sm_80), 2 int8 MMA (native on sm_80/90/120), 3 SynQ with __dp4a, 5 SynQ on FP16 MMAs");
     mod.def("merge_branches", &merge_branches,

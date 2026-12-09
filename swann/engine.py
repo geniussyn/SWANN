@@ -148,6 +148,16 @@ def set_scoring(mode: str) -> None:
     ext().set_tc4(SCORING[mode])
 
 
+def set_prefetch(mask: int = 1, mb: float = 32.0) -> int:
+    """L2 prefetch of fresh code rows in the 4-bit Tensor Core search, for every later
+    search in this process. `mask` bit c lets TcCfg instance c prefetch; the footprint
+    (resident blocks x 64 rows x row bytes) must stay within `mb` MB (mb > 0) or within
+    -mb x the device's L2 size (mb <= 0; 0 means 1 x L2). The default (1, 32) is the
+    previous fixed gate: cfg 0 only, 32 MB. A prefetch changes no result. Returns the cap
+    in bytes."""
+    return int(ext().set_pfc(int(mask), float(mb)))
+
+
 def next_pow2(x: int) -> int:
     n = 1
     while n < x:
