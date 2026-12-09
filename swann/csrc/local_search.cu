@@ -23,8 +23,6 @@
 
 #include <torch/extension.h>
 #include <vector>
-#include <map>
-#include <tuple>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_fp16.h>
@@ -3414,22 +3412,15 @@ static inline size_t shmem_advance(int dim, int Dmax, int L, size_t qb) {
          + (size_t)nsort * (4 + 4 + 1);                  // the probe results
 }
 
-// Resident blocks an SM of the cfg 4 instance (6-block, 4-deep ring) for this team size
-// and dynamic shared memory, cached per (device, team, smem).
-#define TC4_MINRES 6
-static int tc4_resident(int team, size_t shm) {
-    static std::map<std::tuple<int, int, size_t>, int> memo;
-    int dev = 0; C10_CUDA_CHECK(cudaGetDevice(&dev));
-    const auto key = std::make_tuple(dev, team, shm);
-    const auto it = memo.find(key);
-    if (it != memo.end()) return it->second;
-    const void* fn = team == 4 ? (const void*)advance_tc_kernel<4, nib4, 4> : team == 8 ? (const void*)advance_tc_kernel<8, nib4, 4>
-                   : team == 16 ? (const void*)advance_tc_kernel<16, nib4, 4> : (const void*)advance_tc_kernel<32, nib4, 4>;
-    int blocks = 0;
-    if (shm > 48u * 1024u) C10_CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shm));
-    C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, BLOCK, shm));
-    memo[key] = blocks;
-    return blocks;
+// Compute capability major of the current device, cached per device (the cfg rule).
+static int device_cc_major() {
+    static int cache[64] = {0};
+    int dev = 0, n = 0;
+    C10_CUDA_CHECK(cudaGetDevice(&dev));
+    if (dev < 64 && cache[dev]) return cache[dev];
+    C10_CUDA_CHECK(cudaDeviceGetAttribute(&n, cudaDevAttrComputeCapabilityMajor, dev));
+    if (dev < 64) cache[dev] = n;
+    return n;
 }
 
 #define DISPATCH_T(T, TEAMVAR, KERNEL, GRID, SHMEM, STREAM, XPTR, ...)                 \
@@ -3638,12 +3629,11 @@ void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
         // every other Tensor Core form runs cfg 0. A grid of at most one block an
         // SM at d >= 2048 takes the wide block; a grid that fits in three blocks an
         // SM loses nothing to the deep 3-block kernel; past that, wide rows take the
-        // 4-block one -- or, where shared memory and registers let the 6-block cfg 4
-        // keep at least TC4_MINRES blocks an SM resident (228 KB-smem parts: H100,
-        // B200), cfg 4, whose extra resident blocks overlap one block's control phases
-        // with the others' gathers (measured on H100 at d = 3072/4096: 4-11% faster;
-        // on a part whose smem holds 5 blocks it only ties cfg 1, which stays) -- and
-        // narrow rows keep 8 blocks. Every cfg computes the same values.
+        // 4-block one -- on Hopper (sm_90) the 6-block cfg 4 instead, whose extra
+        // resident blocks overlap one block's control phases with the others' gathers
+        // (measured at d = 3072/4096: 4-11% faster on H100; on A100 2-3% slower, on
+        // B200 mixed, on RTX PRO 6000 a tie, so those keep cfg 1) -- and narrow rows
+        // keep 8 blocks. Every cfg computes the same values.
         int cfg = 0;
         if (tc4 == 2 && xbits == 4) {
             cfg = g_tccfg;
@@ -3652,7 +3642,7 @@ void advance(torch::Tensor X, torch::Tensor G, torch::Tensor Qv,
                 cfg = (blocks <= (long long)device_sms() && blocks >= TC3_MINB && dim >= TC3_MIND
                        && shm + sizeof(int) * 3 * MAXD + 1024 <= 48u * 1024u) ? 3
                     : blocks <= 3ll * device_sms() ? 2 : (dim >= 2048 ? 1 : 0);
-                if (cfg == 1 && blocks > 4ll * device_sms() && tc4_resident((int)team_size, shm) >= TC4_MINRES) cfg = 4;
+                if (cfg == 1 && blocks > 4ll * device_sms() && device_cc_major() == 9) cfg = 4;
             }
             g_last_tccfg = cfg;
         }
