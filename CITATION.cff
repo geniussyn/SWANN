@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: If you use SWANN, please cite it as below.
+title: "SWANN: Fragmentation-Aware GPU Graph ANNS for High Recall"
+type: software
+authors:
+  - given-names: Sieun
+    family-names: Kim
+    affiliation: Seoul National University
+  - given-names: Jihyo
+    family-names: Jang
+    affiliation: Seoul National University
+  - given-names: Jaehwi
+    family-names: Min
+    affiliation: Seoul National University
+  - given-names: Sang-Won
+    family-names: Lee
+    affiliation: Seoul National University
+repository-code: "https://github.com/geniussyn/SWANN"
+keywords:
+  - approximate nearest neighbor search
+  - vector search
+  - graph index
+  - gpu

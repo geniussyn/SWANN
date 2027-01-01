@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.venv/
+
+# Builds
+build/
+!src/build/
+dist/
+*.o
+*.so
+
+# Data and results
+data/
+results/
+*.npy
+*.hdf5
+*.fvecs
+
+.vscode/
+.DS_Store

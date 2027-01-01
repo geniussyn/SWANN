@@ -1,0 +1,21 @@
+name: Bug report
+description: Report a bug or an installation problem.
+labels: [bug]
+body:
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What went wrong?
+      description: What happened, and what did you expect? Include the error message.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: How can we reproduce it?
+      description: A short script, with the shape of the data and the search settings.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: GPU, CUDA toolkit, PyTorch and Python versions.
